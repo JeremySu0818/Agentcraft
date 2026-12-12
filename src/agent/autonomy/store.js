@@ -34,8 +34,8 @@ export function inventory(bot) {
 }
 export function observation(bot) {
     const p = bot.entity?.position;
-    return {dimension: bot.game?.dimension, position: p && {x:p.x,y:p.y,z:p.z},
-        health:bot.health, food:bot.food, inventory:inventory(bot),
+    return {dimension: bot.game?.dimension, gameMode: bot.game?.gameMode, position: p && {x:p.x,y:p.y,z:p.z},
+        health:bot.health, food:bot.food, emptySlots:bot.inventory?.emptySlotCount?.(), inventory:inventory(bot),
         equipped:Object.fromEntries(['head','torso','legs','feet','hand','off-hand'].map(slot=>
             [slot,bot.inventory?.slots?.[bot.getEquipmentDestSlot?.(slot)]?.name??null])),
         durability:(bot.inventory?.slots||[]).flatMap((item,slot)=>{
@@ -44,14 +44,42 @@ export function observation(bot) {
         })};
 }
 
+const VALID_PLAN_STATUSES = new Set(['pending', 'in_progress', 'completed', 'skipped']);
+
 // Mission authority is independent of conversation memory and its load_memory switch.
 export class MissionStore {
-    constructor(root, world, {now=Date.now}={}) {
-        this.root = path.join(root, digest(world)); this.world=world; this.now=now;
-        this.file=path.join(this.root,'state.json'); this.state={version:1,world,missions:[],active:null,places:[],explored:[],inbox:[]};
+    constructor(root, world, {now=Date.now, agentName='Agent'}={}) {
+        this.root = path.join(root, digest(world)); this.world=world; this.now=now; this.agentName=agentName;
+        this.file=path.join(this.root,'state.json');
+        this.state={version:1,world,missions:[],active:null,places:[],explored:[],portalBuilds:[],inbox:[]};
         if(fs.existsSync(this.file)) {
             const state=JSON.parse(fs.readFileSync(this.file,'utf8'));
             if(state.version!==1 || state.world!==world) throw new Error('Mission state version/world mismatch; preserved for recovery');
+            state.missions ||= [];
+            state.places ||= [];
+            state.explored ||= [];
+            state.portalBuilds ||= [];
+            state.inbox ||= [];
+            for(const m of state.missions) {
+                if(!Array.isArray(m.plan) && Array.isArray(m.goals)) {
+                    m.plan=m.goals.map(g=>({
+                        id:g.id,
+                        description:g.description,
+                        status:g.status==='completed'?'completed':'pending',
+                        dependencies:Array.isArray(g.dependencies)?g.dependencies:[],
+                        ...(g.note?{note:g.note}:{}),
+                        updatedAt:g.verifiedAt||m.createdAt
+                    }));
+                }
+                m.plan ||= [];
+                if(Array.isArray(m.portalBuilds) && m.portalBuilds.length) {
+                    for(const job of m.portalBuilds) {
+                        const duplicate=state.portalBuilds.some(existing=>
+                            existing.dimension===job.dimension&&existing.x===job.x&&existing.y===job.y&&existing.z===job.z&&existing.axis===job.axis);
+                        if(!duplicate)state.portalBuilds.push(job);
+                    }
+                }
+            }
             this.state=state;
         }
     }
@@ -59,7 +87,7 @@ export class MissionStore {
     get mission() { return this.state.missions.find(m=>m.id===this.state.active); }
     journal(type, data={}) {
         fs.mkdirSync(this.root,{recursive:true});
-        const entry={at:this.now(),type,mission:this.state.active,...data};
+        const entry={at:this.now(),type,mission:this.state.active,agent:this.agentName,...data};
         if(data.type!==undefined){entry.block=data.type;entry.type=type;}
         fs.appendFileSync(path.join(this.root,'journal.jsonl'),JSON.stringify(entry)+'\n',{mode:0o600});
         try {
@@ -84,7 +112,7 @@ export class MissionStore {
         atomic(file,raw); // No truncation, summarisation, or model rewriting.
         atomic(path.join(this.root,id,'revision-1.md'),raw);
         const m={id,source,originMessageId,file:path.relative(this.root,file),originalHash:digest(raw),createdAt:this.now(),status:'active',
-            revision:1,pageSize:32768,specs:[],reviewed:[],goals:[],notes:[],recent:[],failures:{},cooldowns:{},retryAt:0,requests:0,actions:0};
+            revision:1,pageSize:32768,readPages:[],plan:[],notes:[],recent:[],failures:{},cooldowns:{},retryAt:0,requests:0,actions:0};
         this.state.missions.push(m);this.state.active=id;this.save();this.journal('mission_created',{hash:m.originalHash,chars:raw.length});return m;
     }
     raw() { return fs.readFileSync(path.join(this.root,this.mission.file),'utf8'); }
@@ -114,93 +142,76 @@ export class MissionStore {
         const raw=this.raw();if(digest(raw)===m.originalHash)return false;
         if(!raw.trim()) {m.status='needs_input';m.reason='MISSION.md is empty';this.save();return true;}
         m.pageSize=32768;m.revision++;atomic(path.join(this.root,m.id,`revision-${m.revision}.md`),raw);
-        m.originalHash=digest(raw);m.readPages=[];m.reviewed=[];m.specs=[];m.goals=[];m.recent=[];m.failures={};m.cooldowns={};
+        m.originalHash=digest(raw);m.readPages=[];m.plan=[];m.recent=[];m.failures={};m.cooldowns={};
+        m.reason='';m.retryAt=0;m.recovery=null;
         if(m.status!=='cancelled')m.status='active';
         this.journal('player_file_revision',{revision:m.revision,hash:m.originalHash});this.save();return true;
     }
-    compile(page, requirements) {
-        if(!this.mission.readPages?.includes(page))throw new Error('Read the original page before reviewing its requirements');
-        if(!Array.isArray(requirements)||!requirements.length) throw new Error('List the requirements or explicitly record this page as contextual background');
-        for(const r of requirements) {
-            if(!r||!['constraint','objective','context','acceptance'].includes(r.kind)||typeof r.text!=='string'||!r.text.trim()) throw new Error('Each requirement needs kind and text');
+    setPlan(steps, {partial=false, removeIds=[]}={}) {
+        if(!this.mission)throw new Error('No active mission');
+        if(!Array.isArray(steps))throw new Error('Plan steps must be an array');
+        if(!Array.isArray(removeIds)||removeIds.some(id=>typeof id!=='string'||!id.trim()))throw new Error('removeIds must be an array of step IDs');
+        if(!partial&&!steps.length)throw new Error('Provide a non-empty plan array');
+        this.mission.plan ||= [];
+        const existingMap=new Map(this.mission.plan.map(s=>[s.id,s]));
+        const incomingIds=new Set();
+        const removeSet=new Set(removeIds);
+        const now=this.now();
+        const normalizeStep=s=>{
+            if(!s||typeof s!=='object'||Array.isArray(s))throw new Error('Each plan step must be an object');
+            if(typeof s.id!=='string'||!s.id.trim())throw new Error('Each plan step requires a non-empty id');
+            if(incomingIds.has(s.id))throw new Error(`Duplicate plan step id '${s.id}'`);
+            incomingIds.add(s.id);
+            const prev=!removeSet.has(s.id)?existingMap.get(s.id):null;
+            const description=s.description!==undefined?s.description:prev?.description;
+            const status=s.status!==undefined?s.status:(prev?.status??'pending');
+            const dependencies=s.dependencies!==undefined?s.dependencies:(prev?.dependencies??[]);
+            const note=s.note!==undefined?s.note:prev?.note;
+            const unchanged=prev && prev.description===description && prev.status===status &&
+                JSON.stringify(prev.dependencies||[])===JSON.stringify(dependencies) && prev.note===note;
+            return {
+                id:s.id,
+                description,
+                status,
+                dependencies,
+                ...(note!==undefined?{note}:{}),
+                updatedAt:unchanged?(prev.updatedAt??now):now
+            };
+        };
+        const normalizedIncoming=steps.map(normalizeStep);
+        const nextPlan=partial
+            ?[...this.mission.plan.filter(s=>!removeSet.has(s.id)&&!incomingIds.has(s.id)),...normalizedIncoming]
+            :normalizedIncoming;
+        const ids=new Set(nextPlan.map(s=>s.id));
+        if(ids.size!==nextPlan.length)throw new Error('Duplicate plan step IDs');
+        for(const s of nextPlan) {
+            if(typeof s.description!=='string'||!s.description.trim())throw new Error(`Plan step '${s.id}' requires a description`);
+            if(!VALID_PLAN_STATUSES.has(s.status))throw new Error(`Invalid status '${s.status}' for plan step '${s.id}'`);
+            if(!Array.isArray(s.dependencies)||s.dependencies.some(d=>typeof d!=='string'||!ids.has(d)||d===s.id))
+                throw new Error(`Invalid dependency in plan step '${s.id}'`);
+            if(s.note!==undefined&&typeof s.note!=='string')throw new Error(`Plan step '${s.id}' note must be a string`);
         }
-        const m=this.mission;m.specs=m.specs.filter(s=>s.page!==page);
-        requirements.forEach((r,i)=>m.specs.push({id:`p${page}r${i+1}`,page,kind:r.kind,text:r.text}));
-        if(!m.reviewed.includes(page))m.reviewed.push(page);
-        this.save();return {reviewed:m.reviewed.length,total:this.chunks().length};
+        const visiting=new Set(), done=new Set(), byId=new Map(nextPlan.map(s=>[s.id,s]));
+        const visit=id=>{
+            if(visiting.has(id))throw new Error('Cyclic plan dependencies');
+            if(done.has(id))return;
+            visiting.add(id);
+            for(const dep of byId.get(id).dependencies)visit(dep);
+            visiting.delete(id);
+            done.add(id);
+        };
+        for(const s of nextPlan)visit(s.id);
+        this.mission.plan=nextPlan;
+        this.save();
+        this.journal('plan_updated',{total:nextPlan.length,partial});
+        return this.mission.plan;
     }
-    get compiled() { return this.mission?.reviewed.length===this.chunks().length; }
-    plan(goals, {partial=false}={}) {
-        if(!this.compiled)throw new Error('Read and compile every source page before planning');
-        if(!Array.isArray(goals)||!goals.length)throw new Error('Provide a nonempty goal graph');
-        const ids=new Set(goals.map(g=>g.id));if(ids.size!==goals.length)throw new Error('Duplicate goal IDs');
-        const specs=new Set(this.mission.specs.map(s=>s.id));
-        for(const g of goals) {
-            if(typeof g.id!=='string'||!g.id||typeof g.description!=='string'||!g.description.trim()||!Array.isArray(g.dependencies)||!Array.isArray(g.sources)||!g.sources.length||g.sources.some(s=>!specs.has(s)))throw new Error('Each goal needs id, description, dependencies and valid source requirement IDs');
-            if(g.dependencies.some(d=>!ids.has(d)||d===g.id))throw new Error('Invalid goal dependency');
-            if(!Array.isArray(g.checks)||!g.checks.length)throw new Error('Each goal requires verifiable completion checks');
-            if(g.final!==undefined&&typeof g.final!=='boolean')throw new Error('final must be boolean');
-            for(const c of g.checks)validateCheck(c);
-        }
-        const visiting=new Set(),done=new Set(),byId=new Map(goals.map(g=>[g.id,g]));
-        const visit=id=>{if(visiting.has(id))throw new Error('Cyclic goal dependencies');if(done.has(id))return;visiting.add(id);byId.get(id).dependencies.forEach(visit);visiting.delete(id);done.add(id);};
-        goals.forEach(g=>visit(g.id));
-        for(const s of this.mission.specs.filter(s=>!partial&&['objective','acceptance'].includes(s.kind)))
-            if(!goals.some(g=>g.sources.includes(s.id)))throw new Error(`Requirement ${s.id} has no goal`);
-        if(!partial&&!goals.some(g=>g.final!==false))throw new Error('At least one final outcome must be verified');
-        const old=new Map(this.mission.goals.map(g=>[g.id,g]));
-        this.mission.goals=goals.map(g=>{
-            const previous=old.get(g.id),same=previous&&JSON.stringify(previous.checks)===JSON.stringify(g.checks)&&previous.description===g.description&&JSON.stringify(previous.dependencies)===JSON.stringify(g.dependencies);
-            return {id:g.id,description:g.description,checks:g.checks,dependencies:g.dependencies,sources:g.sources,final:g.final??true,status:same?previous.status:'pending',...(same?{evidence:previous.evidence,verifiedAt:previous.verifiedAt}:{})};
-        });
-        this.save();return this.mission.goals;
+    finish(bot, report='') {
+        if(!this.mission)throw new Error('No active mission');
+        this.mission.status='completed';
+        this.mission.completedAt=this.now();
+        this.mission.report=String(report||'').trim();
+        this.save();
+        this.journal('mission_completed',{report:this.mission.report,state:observation(bot)});
     }
-    verifyGoal(id, bot) {
-        const g=this.mission.goals.find(g=>g.id===id);if(!g)throw new Error('Unknown goal');
-        if(g.status==='completed'&&g.final===false&&g.evidence)return g;
-        if(g.dependencies.some(id=>this.mission.goals.find(g=>g.id===id).status!=='completed'))throw new Error('Finish dependencies first');
-        const missing=g.checks.filter(c=>!this.check(c,bot));
-        if(missing.length)throw new Error(`Completion evidence missing: ${JSON.stringify(missing)}`);
-        g.status='completed';g.verifiedAt=this.now();
-        g.evidence={state:observation(bot),actions:this.mission.recent.filter(r=>g.checks.some(c=>c.type==='tool'&&c.name===r.name&&r.result.status==='ok'&&(!c.contains||r.result.text.includes(c.contains))))};
-        this.save();this.journal('goal_verified',{goal:id,checks:g.checks,evidence:g.evidence});return g;
-    }
-    check(c,bot) {
-        const state=observation(bot);
-        if(c.type==='inventory')return (state.inventory[c.item.replace(/^minecraft:/,'')]||0)>=c.count;
-        if(c.type==='equipment')return bot.inventory?.slots?.[bot.getEquipmentDestSlot(c.slot)]?.name===c.item.replace(/^minecraft:/,'');
-        if(c.type==='dimension')return String(state.dimension).replace(/^minecraft:/,'')===c.dimension.replace(/^minecraft:/,'');
-        if(c.type==='position')return this.check({type:'dimension',dimension:c.dimension},bot)&&state.position&&Math.hypot(state.position.x-c.x,state.position.y-c.y,state.position.z-c.z)<=c.radius;
-        if(c.type==='block')return this.check({type:'dimension',dimension:c.dimension},bot)&&bot.blockAt(new bot.entity.position.constructor(c.x,c.y,c.z))?.name===c.item.replace(/^minecraft:/,'');
-        if(c.type==='tool')return this.mission.recent.some(r=>r.name===c.name&&r.result.status==='ok'&&r.at>this.mission.createdAt&&(!c.contains||r.result.text.includes(c.contains)));
-        return false;
-    }
-    validateFinish(bot) {
-        if(!this.compiled||!this.mission.goals.length||this.mission.goals.some(g=>g.status!=='completed'))throw new Error('All source pages and goals must be verified first');
-        if(!this.mission.goals.some(g=>g.final!==false))throw new Error('At least one final outcome must be verified');
-        for(const s of this.mission.specs.filter(s=>['objective','acceptance'].includes(s.kind)))
-            if(!this.mission.goals.some(g=>g.sources.includes(s.id)))throw new Error(`Original requirement ${s.id} still has no verified goal`);
-        // Item/equipment/position outcomes must still be true at mission completion.
-        for(const g of this.mission.goals.filter(g=>g.final!==false))
-            for(const c of g.checks) {
-                const historical=c.type==='tool'&&g.evidence?.actions?.some(r=>r.name===c.name&&r.result.status==='ok'&&(!c.contains||r.result.text.includes(c.contains)));
-                if(!historical&&!this.check(c,bot))throw new Error(`Final condition no longer true for ${g.id}: ${JSON.stringify(c)}`);
-            }
-        return true;
-    }
-    finish(bot) {
-        this.validateFinish(bot);
-        this.mission.status='completed';this.save();this.journal('mission_completed');
-    }
-}
-function validateCheck(c) {
-    if(!c||!['inventory','equipment','dimension','position','block','tool'].includes(c.type))throw new Error('Unsupported evidence check');
-    if(['inventory','equipment','block'].includes(c.type)&&typeof c.item!=='string')throw new Error('Evidence needs item/block name');
-    if(c.type==='inventory'&&(!Number.isSafeInteger(c.count)||c.count<1))throw new Error('Inventory count must be positive');
-    if(c.type==='equipment'&&!['head','torso','legs','feet','hand','off-hand'].includes(c.slot))throw new Error('Invalid equipment slot');
-    if(['position','dimension','block'].includes(c.type)&&typeof c.dimension!=='string')throw new Error('Evidence needs dimension');
-    if(['position','block'].includes(c.type)&&!['x','y','z'].every(k=>Number.isFinite(c[k])))throw new Error('Invalid evidence coordinates');
-    if(c.type==='position'&&(!Number.isFinite(c.radius)||c.radius<0||c.radius>16))throw new Error('Position radius must be 0..16');
-    if(c.type==='tool'&&typeof c.name!=='string')throw new Error('Tool evidence needs a name');
-    if(c.type==='tool'&&c.contains!==undefined&&typeof c.contains!=='string')throw new Error('Tool evidence contains must be a string, e.g. "Broke 2/2 oak_log"');
 }

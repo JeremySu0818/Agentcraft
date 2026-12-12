@@ -30,11 +30,19 @@ export class AgentSystem {
     }
     async recordWorldEvent(note) {
         if (this.agent.prompter.use_brain) this.brain.message_history.push({ role: 'system', content: note });
+        if (this.autonomy) {
+            const pos = this.agent.bot?.entity?.position;
+            this.autonomy.recordEvent?.(note, {
+                isDeath: /died/i.test(note),
+                position: pos && { x: pos.x, y: pos.y, z: pos.z },
+                dimension: this.agent.bot?.game?.dimension
+            });
+        }
         await this.agent.history.add('system', note);
         await this.agent.history.save();
     }
     handleMessage(source,message,shouldInterrupt=()=>false,maxResponses=Infinity) {
-        if(this.autonomyFailed)return this.agent.routeResponse(source,'任務狀態初始化失敗，原檔已保留；修復前不會執行新任務。請查看啟動紀錄。');
+        if(this.autonomyFailed)return this.agent.routeResponse(source,'Mission state initialization failed (original files preserved). Fix the issue before starting new missions; see startup logs.');
         if(this.autonomy) {
             if(['system',this.agent.name].includes(source)) return Promise.resolve(false);
             return this.autonomy.handle(source,message);
@@ -257,7 +265,7 @@ export class AgentSystem {
     snapshot() {return {version:1,goals:this.brain.goals.toJSON(),notes:this.rp.playerNotes,locations:this.agent.memory_bank?.getJson?.(),
         directive:this.currentDirective,lastDirective:this.lastDirective,scope:this.scope(),
         ...(this.autonomy?.store?.mission?{mission:{id:this.autonomy.store.mission.id,status:this.autonomy.store.mission.status,
-            reason:this.autonomy.store.mission.reason,goals:this.autonomy.store.mission.goals,requests:this.autonomy.store.mission.requests,actions:this.autonomy.store.mission.actions}}:{})};}
+            reason:this.autonomy.store.mission.reason,plan:this.autonomy.store.mission.plan,requests:this.autonomy.store.mission.requests,actions:this.autonomy.store.mission.actions}}:{})};}
     scope() {return `${settings.host}:${settings.port}/${settings.world_id||this.agent.bot?.worldIdentity||'unknown'}/${this.agent.bot?.game?.dimension||'unknown'}`;}
     restore(state, turns = []) {
         if (state?.version === 1) this.saved = state;

@@ -4,10 +4,10 @@ import {stripVTControlCharacters} from 'node:util';
 const clean=value=>stripVTControlCharacters(String(value??''))
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g,' ').trim();
 const coordinates=p=>p?[p.x,p.y,p.z].map(n=>Math.floor(n)).join(', '):'';
-const statuses={ok:'成功',partial:'部分完成',failed:'失敗',blocked:'受阻',cancelled:'取消'};
+const statuses={ok:'OK',partial:'PARTIAL',failed:'FAILED',blocked:'BLOCKED',cancelled:'CANCELLED'};
 function display(value) {
-    if(Array.isArray(value))return value.map(display).join('；');
-    if(value&&typeof value==='object')return Object.entries(value).map(([k,v])=>clean(k)+'='+display(v)).join(' · ');
+    if(Array.isArray(value))return value.map(display).join('; ');
+    if(value&&typeof value==='object')return Object.entries(value).map(([k,v])=>clean(k)+'='+display(v)).join(' | ');
     return clean(value);
 }
 function callText(call,compact) {
@@ -15,7 +15,7 @@ function callText(call,compact) {
         if(key.endsWith('_json')&&typeof value==='string') {
             try {
                 const records=JSON.parse(value);
-                if(compact&&Array.isArray(records))return key.slice(0,-5)+'='+records.length+' 筆';
+                if(compact&&Array.isArray(records))return key.slice(0,-5)+'='+records.length+' items';
                 return display(records);
             } catch {}
         }
@@ -29,10 +29,10 @@ function output(e,compact) {
         try {
             const data=JSON.parse(text);
             if(compact) {
-                if(e.name==='readMission')return '已讀取第 '+data.page+' / '+data.pages+' 頁';
-                if(Array.isArray(data.records))return '已讀取 '+data.records.length+' 筆，共 '+data.total+' 筆';
-                if(Array.isArray(data.next))return '共 '+data.total+' 個目標';
-                if(text.length>700)return '完整資料見 activity.log（'+text.length+' 字元）';
+                if(e.name==='readMission')return 'Read page '+data.page+' / '+data.pages;
+                if(Array.isArray(data.records))return 'Read '+data.records.length+' of '+data.total;
+                if(Array.isArray(data.steps)||Array.isArray(data.next))return 'Plan updated: '+data.total+' step(s)';
+                if(text.length>700)return 'Full output in activity.log ('+text.length+' chars)';
             }
             return display(data);
         } catch {}
@@ -46,13 +46,12 @@ export function activityLines(e,{compact=false}={}) {
     // Older mining events stored the block type in the event type field.
     const type=e.broken!=null&&e.message?'mining_progress':e.type;
     switch(type) {
-        case 'chat_request': add(e.source||'玩家',e.message);break;
+        case 'chat_request': add(e.source||'Player',e.message);break;
         case 'chat_response':
-        case 'model_response':
-        case 'completion_audit': {
-            add('Andy',e.text);
+        case 'model_response': {
+            add(clean(e.agent||'Agent'),e.text);
             const calls=e.calls||[];
-            calls.forEach((c,i)=>add(i?'延後':'工具',callText(c,compact)));
+            calls.forEach((c,i)=>add(i?'DEFERRED':'TOOL',callText(c,compact)));
             break;
         }
         case 'tool_result': {
@@ -60,26 +59,26 @@ export function activityLines(e,{compact=false}={}) {
             add(label,e.name+'  '+output(e,compact));
             break;
         }
-        case 'spawn': add('上線',e.state.dimension+' ('+coordinates(e.state.position)+')');break;
-        case 'mission_created': add('任務','已建立新任務');break;
-        case 'mission_paused': case 'mission_interrupted': add('中斷',e.reason||type);break;
-        case 'mission_completed': add('任務','驗收通過');break;
-        case 'chat_error': case 'runtime_error': add('錯誤',e.error);break;
-        case 'inventory_check': add('整理',e.result.text);break;
-        case 'inventory_discard': add('丟棄',e.item+' × '+e.count);break;
-        case 'inventory_storage': add('收納',e.dimension+' ('+coordinates(e.position)+') '+display(e.contents));break;
+        case 'spawn': add('SPAWN',e.state.dimension+' ('+coordinates(e.state.position)+')');break;
+        case 'mission_created': add('MISSION','Created new mission');break;
+        case 'mission_paused': case 'mission_interrupted': add('INTERRUPT',e.reason||type);break;
+        case 'mission_completed': add('MISSION','Completed');break;
+        case 'plan_updated': add('PLAN','Updated ('+(e.total??0)+' steps)');break;
+        case 'world_event': add('EVENT',e.note);break;
+        case 'chat_error': case 'runtime_error': add('ERROR',e.error);break;
+        case 'inventory_storage': add('STORAGE',e.dimension+' ('+coordinates(e.position)+') '+display(e.contents));break;
         case 'portal_material_progress':
-            add('建門補料',e.phase+' 黑曜石 '+(e.inventory?.obsidian||0)+
-                (e.gained!=null?' 本次入袋 '+e.gained:'')+
-                (e.target?' ('+coordinates(e.target)+')':'')+(e.actual?' 生成結果 '+e.actual:''));
+            add('PORTAL',e.phase+' obsidian='+(e.inventory?.obsidian||0)+
+                (e.gained!=null?' gained='+e.gained:'')+
+                (e.target?' ('+coordinates(e.target)+')':'')+(e.actual?' result='+e.actual:''));
             break;
         case 'mining_progress':
-            if(!compact||/failed|Cannot reach/i.test(e.message))add('採礦',e.message+' ('+coordinates(e.position)+')');
+            if(!compact||/failed|Cannot reach/i.test(e.message))add('MINING',e.message+' ('+coordinates(e.position)+')');
             break;
-        case 'mining_gain': add('入袋',e.block+' 目前 '+e.amount);break;
-        case 'mining_stalled': add('卡住',e.block+' 暫時避開 ('+coordinates(e.target)+')');break;
+        case 'mining_gain': add('GAIN',e.block+' total='+e.amount);break;
+        case 'mining_stalled': add('STALLED',e.block+' skipping ('+coordinates(e.target)+')');break;
         default:
-            if(e.amount!=null&&e.position)add('入袋',e.type+' 目前 '+e.amount);
+            if(e.amount!=null&&e.position)add('GAIN',e.type+' total='+e.amount);
     }
     return lines;
 }
