@@ -17,22 +17,150 @@ function step(id='step1',description='Complete objective',extra={}) {
     return {id,description,dependencies:[],...extra};
 }
 
-test('huge single-line original prompt is lossless, paged on demand, and prompt stays bounded',t=>{
-    const {store,agent}=setup(t);const raw='Keep player chests untouched. '+'Long mission detail '.repeat(12000)+'Finish cleanly.';
+test('huge original mission fits model capacity and is injected completely verbatim without pagination',t=>{
+    const {store,agent}=setup(t);
+    const raw='Keep player chests untouched. '+'Long mission detail '.repeat(12000)+'Finish cleanly.';
     store.create(raw,'Player');
     assert.equal(store.raw(),raw);
-    assert.equal(store.chunks().length,Math.ceil(raw.length/32768));
-    assert.equal(store.chunks().join(''),raw);
+    assert.equal(store.chunks().length,1);
+    assert.equal(store.chunks()[0],raw);
     const runtime=new MissionRuntime(agent,{store});
-    const prompt=runtime.prompt();
-    assert.ok(prompt.length<40000);
-    assert.ok(prompt.includes('readMission'));
-    const p2=store.read(2);
-    assert.equal(p2.page,2);
-    assert.deepEqual(store.mission.readPages,[2]);
+    const ctx=runtime.assembleTurnContext();
+    assert.equal(ctx.fallbackMode,false);
+    assert.ok(ctx.prompt.includes('Keep player chests untouched.'));
+    assert.ok(ctx.prompt.includes('Finish cleanly.'));
+    assert.ok(ctx.prompt.includes(JSON.stringify(raw)));
+    assert.doesNotMatch(ctx.prompt,/CAPACITY FALLBACK/);
     const reload=new MissionStore(path.dirname(store.root),'test-world');
     assert.equal(reload.raw(),raw);
-    assert.deepEqual(reload.mission.readPages,[2]);
+});
+
+test('constrained context compacts non-authoritative history and observations before touching mission text',t=>{
+    const {store,agent}=setup(t);
+    agent.prompter.profile.context_window=18500;
+    const raw='REQ_START: preserve all details. '+'Constraint item. '.repeat(900)+'REQ_END: report final coordinates.';
+    store.create(raw,'Player');
+    store.setPlan(Array.from({length:40},(_,i)=>step(`s${i}`,`Step ${i} `+ 'details '.repeat(15))));
+    for(let i=0;i<50;i++)store.mission.notes.push({at:i,text:`Note ${i}: `+ 'observed data '.repeat(20)});
+    for(let i=0;i<50;i++)store.state.places.push({name:`place_${i}`,kind:'storage',dimension:'overworld',x:i,y:64,z:i,contents:[{name:'cobblestone',count:64}]});
+    for(let i=0;i<35;i++){
+        store.mission.recent.push({
+            at:i,name:'surveyEnvironment',args:{radius:2},
+            result:{status:'ok',text:`Result ${i}: `+'terrain payload '.repeat(400),spatial:{localMap:{cells:'x'.repeat(2000)}}},
+            state:{dimension:'overworld',position:{x:i,y:64,z:i},inventory:{cobblestone:64},durability:[{slot:0,item:'diamond_pickaxe',remaining:1500}]}
+        });
+    }
+    const runtime=new MissionRuntime(agent,{store});
+    const ctx=runtime.assembleTurnContext();
+    assert.equal(ctx.fallbackMode,false);
+    assert.ok(ctx.estimatedInputTokens<=ctx.modelInfo.maxInputTokens);
+    assert.ok(ctx.prompt.includes('REQ_START: preserve all details.'));
+    assert.ok(ctx.prompt.includes('REQ_END: report final coordinates.'));
+    assert.ok(ctx.omittedRecent>0 || ctx.recent.length<35);
+    assert.equal(ctx.includeFreshState,false);
+});
+
+test('oversized mission exceeding model capacity uses dynamic fallback, guards finishMission, and recovers when capacity grows',async t=>{
+    const {store,agent}=setup(t);
+    agent.prompter.profile.context_window=20000;
+    const raw='START_CONSTRAINT: do not break glass.\n'+'Detail clause for long specification.\n'.repeat(2600)+'END_CONSTRAINT: leave area lit.';
+    store.create(raw,'Player');
+    const runtime=new MissionRuntime(agent,{store});
+    const ctx1=runtime.assembleTurnContext();
+    assert.equal(ctx1.fallbackMode,true);
+    assert.ok(ctx1.totalPages>1);
+    assert.match(ctx1.prompt,/CAPACITY FALLBACK/);
+    assert.ok(ctx1.prompt.includes('START_CONSTRAINT'));
+    assert.ok(ctx1.unreadPages.includes(2));
+
+    // Cannot finish silently while unread pages remain
+    await assert.rejects(runtime.tool('finishMission',{report:'Done early'}),/unread pages remain/i);
+
+    // Read every unread page; activePage switches so each page is injected verbatim
+    for(const p of ctx1.unreadPages) {
+        const res=JSON.parse(await runtime.tool('readMission',{page:p}));
+        assert.equal(res.page,p);
+        assert.equal(res.totalChars,raw.length);
+        assert.ok(runtime.prompt().includes(JSON.stringify(res.text)));
+    }
+    const reload=new MissionStore(path.dirname(store.root),'test-world');
+    assert.equal(reload.unreadPages().length,0);
+
+    // Now all requirements were read -> finishMission succeeds
+    await runtime.tool('finishMission',{report:'All clauses verified and completed.'});
+    assert.equal(store.mission.status,'completed');
+
+    // Switching to a larger-context model automatically exits fallback mode and restores full verbatim injection
+    store.mission.status='active';
+    agent.prompter.profile.context_window=200000;
+    const ctxLarge=runtime.assembleTurnContext();
+    assert.equal(ctxLarge.fallbackMode,false);
+    assert.ok(ctxLarge.prompt.includes('START_CONSTRAINT'));
+    assert.ok(ctxLarge.prompt.includes('END_CONSTRAINT'));
+});
+
+test('runtime context_length_exceeded tightens budget, sheds non-authoritative history, and preserves full mission',async t=>{
+    const {store,agent}=setup(t);
+    const raw='MUST_KEEP_START. '+'Requirement line. '.repeat(250)+'MUST_KEEP_END.';
+    store.create(raw,'Player');
+    for(let i=0;i<25;i++){
+        store.mission.recent.push({
+            at:i,name:'inspectVolume',args:{},
+            result:{status:'ok',text:`Old output ${i}: `+'block '.repeat(1200)},
+            state:{dimension:'overworld',position:{x:i,y:64,z:0},inventory:{}}
+        });
+    }
+    let calls=0;
+    const prompts=[];
+    const runtime=new MissionRuntime(agent,{store,wait:async()=>{},request:async(history,prompt)=>{
+        calls++;
+        prompts.push({prompt,content:history[0].content});
+        if(calls===1) {
+            throw Object.assign(new Error("This model's maximum context length is 24000 tokens. However, your messages resulted in 45000 tokens."),{code:'context_length_exceeded'});
+        }
+        return ['',[{name:'finishMission',arguments:{report:'Recovered cleanly'}}]];
+    }});
+    await runtime.run(0);
+    assert.equal(calls,2);
+    assert.equal(store.mission.status,'completed');
+    assert.ok(prompts[1].prompt.includes('MUST_KEEP_START.'));
+    assert.ok(prompts[1].prompt.includes('MUST_KEEP_END.'));
+    assert.ok(prompts[1].content.length<prompts[0].content.length);
+});
+
+test('route classifies long amendments without fixed 12k bypass and preserves verbatim text beyond router capacity',async t=>{
+    const {store,agent}=setup(t);
+    store.create('Initial bridge objective','Player');
+    const longAmend='Please amend the active mission: '+'extra specification '.repeat(1100)+'FINAL_AMENDMENT_CLAUSE.';
+    let routedCalls=0;
+    const runtime=new MissionRuntime(agent,{store,request:async(history,prompt,tools,role)=>{
+        routedCalls++;
+        assert.equal(role,'conversation');
+        assert.ok(history[0].content.includes('FINAL_AMENDMENT_CLAUSE.'));
+        return ['',[{name:'amendMission',arguments:{}}]];
+    }});
+    runtime.pump=()=>{};
+    await runtime.handle('Player',longAmend);
+    assert.equal(routedCalls,1);
+    assert.equal(store.state.missions.length,1);
+    assert.equal(store.mission.revision,2);
+    assert.ok(store.raw().includes('Initial bridge objective'));
+    assert.ok(store.raw().includes('FINAL_AMENDMENT_CLAUSE.'));
+    assert.ok(runtime.prompt().includes('FINAL_AMENDMENT_CLAUSE.'));
+
+    // Even when a message exceeds a tiny router model's capacity, full verbatim text is saved without truncation
+    agent.prompter.profile.context_window=8192;
+    const hugeNew='NEW_START_REQ. '+'huge payload '.repeat(6000)+'NEW_END_REQ.';
+    let sawExcerptNotice=false;
+    runtime.request=async(history)=>{
+        sawExcerptNotice=/CAPACITY FALLBACK FOR ROUTING ONLY/.test(history[0].content);
+        assert.ok(history[0].content.includes('NEW_START_REQ.'));
+        assert.ok(history[0].content.includes('NEW_END_REQ.'));
+        return ['',[{name:'assignMission',arguments:{}}]];
+    };
+    await runtime.handle('Player',hugeNew);
+    assert.equal(sawExcerptNotice,true);
+    assert.equal(store.raw(),hugeNew);
 });
 
 test('manual mission revision preserves originals and invalidates stale plan',t=>{

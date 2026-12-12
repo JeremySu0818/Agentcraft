@@ -8,12 +8,15 @@ self-prompt loop or a cumulative step/tool budget.
 ## Player workflow
 
 Tell the bot what to accomplish in normal chat. It saves the **complete original
-message** in `bots/<name>/missions/<world-hash>/<mission-id>/MISSION.md`. Single-page
-missions are included verbatim in the prompt; long messages are paged in
-32,768-character chunks via `readMission` (older missions retain their original
-page boundaries until edited). Corrections append the exact player message; manual
-edits to `MISSION.md` create a new revision and invalidate stale plans while
-retaining previous revisions on disk.
+message** in `bots/<name>/missions/<world-hash>/<mission-id>/MISSION.md`. As long
+as the model's available context capacity allows, every autonomous decision turn
+injects the **complete, unsummarized latest `MISSION.md`** verbatim. When context
+space is tight, non-authoritative history (tool results, working memory, and
+observations) is compressed or offloaded first; only when the full mission itself
+exceeds available model capacity does it fall back to dynamic capacity-sized
+pages via `readMission` with explicit unread-page tracking. Corrections append the
+exact player message; manual edits to `MISSION.md` create a new revision and
+invalidate stale plans while retaining previous revisions on disk.
 
 The model owns understanding, planning, strategy, and completion judgment:
 - `setMissionPlan` / `updateMissionPlan` / `readMissionPlan`: optional working
@@ -51,9 +54,11 @@ respected and reported, not treated as mission completion.
 
 The executor observes after each tool call. If a provider emits a batch, the
 first call executes and the remaining proposals are recorded as deferred; the
-next model turn reassesses rather than blindly executing stale proposals. Prompt
-context uses compact recent-result previews; original tool outputs and older
-notes remain readable through `readExecutionJournal` and `readMissionNotes`.
+next model turn reassesses rather than blindly executing stale proposals. Recent
+tool results, working memory, and observations are sized to the model's context
+capacity (compressing oldest/bulkiest items first while keeping the authoritative
+mission intact); original tool outputs and older notes remain readable through
+`readExecutionJournal` and `readMissionNotes`.
 
 ## Recovery and world identity
 

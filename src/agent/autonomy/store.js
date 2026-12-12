@@ -1,5 +1,6 @@
 import {activityLines} from './activity.js';
 import {remainingUses} from '../library/durability.js';
+import {estimateTokens} from '../../models/context_limits.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -44,6 +45,85 @@ export function observation(bot) {
         })};
 }
 
+function mergeRanges(ranges = []) {
+    const valid = ranges
+        .filter(r => Array.isArray(r) && Number.isFinite(r[0]) && Number.isFinite(r[1]) && r[1] > r[0])
+        .map(([s, e]) => [Math.floor(s), Math.floor(e)])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const merged = [];
+    for (const [s, e] of valid) {
+        const last = merged[merged.length - 1];
+        if (last && s <= last[1]) last[1] = Math.max(last[1], e);
+        else merged.push([s, e]);
+    }
+    return merged;
+}
+
+function rangeCovered(start, end, ranges = []) {
+    if (end <= start) return true;
+    return ranges.some(([s, e]) => s <= start && e >= end);
+}
+
+function avoidSurrogateSplit(text, start, end) {
+    if (end <= start + 1 || end >= text.length) return end;
+    const prev = text.charCodeAt(end - 1);
+    return prev >= 0xd800 && prev <= 0xdbff ? end - 1 : end;
+}
+
+/**
+ * Split raw mission text dynamically according to actual model capacity.
+ * When no capacity constraint applies or the full text fits, returns a single verbatim range.
+ */
+export function chunkTextByCapacity(raw, { maxTokens = null, maxChars = null, calibration = 1, estimator = estimateTokens } = {}) {
+    const text = String(raw ?? '');
+    if (!text) return [{ page: 1, pages: 1, start: 0, end: 0, text: '' }];
+    const tokenLimit = Number.isFinite(maxTokens) && maxTokens > 0 ? Math.floor(maxTokens) : null;
+    const charLimit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : null;
+    const fits = slice => {
+        if (charLimit && slice.length > charLimit) return false;
+        if (tokenLimit && estimator(slice, calibration) > tokenLimit) return false;
+        return true;
+    };
+    if ((!tokenLimit && !charLimit) || fits(text)) {
+        return [{ page: 1, pages: 1, start: 0, end: text.length, text }];
+    }
+    const ranges = [];
+    let start = 0;
+    while (start < text.length) {
+        let hi = charLimit ? Math.min(text.length, start + charLimit) : text.length;
+        if (tokenLimit) {
+            // Fast upper-bound clamp using max possible density (~0.25 tokens/char min) then binary search.
+            hi = Math.min(hi, start + Math.max(1, tokenLimit * 4));
+        }
+        let lo = start + 1;
+        let best = lo;
+        if (fits(text.slice(start, hi))) {
+            best = hi;
+        } else {
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (fits(text.slice(start, mid))) {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+        let end = avoidSurrogateSplit(text, start, best);
+        if (end < text.length && end - start > 64) {
+            const windowStart = start + Math.floor((end - start) * 0.85);
+            const nl = text.lastIndexOf('\n', end - 1);
+            if (nl >= windowStart) end = nl + 1;
+        }
+        if (end <= start) end = Math.min(text.length, start + 1);
+        ranges.push({ start, end, text: text.slice(start, end) });
+        start = end;
+    }
+    const pages = ranges.length;
+    return ranges.map((r, i) => ({ page: i + 1, pages, ...r }));
+}
+
 const VALID_PLAN_STATUSES = new Set(['pending', 'in_progress', 'completed', 'skipped']);
 
 // Mission authority is independent of conversation memory and its load_memory switch.
@@ -72,6 +152,10 @@ export class MissionStore {
                     }));
                 }
                 m.plan ||= [];
+                m.readPages ||= [];
+                m.readRanges ||= [];
+                m.activePage ||= 1;
+                delete m.pageSize;
                 if(Array.isArray(m.portalBuilds) && m.portalBuilds.length) {
                     for(const job of m.portalBuilds) {
                         const duplicate=state.portalBuilds.some(existing=>
@@ -112,25 +196,46 @@ export class MissionStore {
         atomic(file,raw); // No truncation, summarisation, or model rewriting.
         atomic(path.join(this.root,id,'revision-1.md'),raw);
         const m={id,source,originMessageId,file:path.relative(this.root,file),originalHash:digest(raw),createdAt:this.now(),status:'active',
-            revision:1,pageSize:32768,readPages:[],plan:[],notes:[],recent:[],failures:{},cooldowns:{},retryAt:0,requests:0,actions:0};
+            revision:1,activePage:1,readPages:[],readRanges:[],fallbackBudget:null,plan:[],notes:[],recent:[],failures:{},cooldowns:{},retryAt:0,requests:0,actions:0};
         this.state.missions.push(m);this.state.active=id;this.save();this.journal('mission_created',{hash:m.originalHash,chars:raw.length});return m;
     }
     raw() { return fs.readFileSync(path.join(this.root,this.mission.file),'utf8'); }
-    chunks() {
-        // Character pages also handle a huge prompt consisting of one long line.
-        const raw=this.raw(), pages=[];
-        // Retain source IDs for missions created by older clients.
-        const size=this.mission.pageSize||2400;
-        for(let i=0;i<raw.length;i+=size) pages.push(raw.slice(i,i+size));
-        return pages;
+    chunkRanges(options = null) {
+        const raw=this.raw();
+        const opts=options||(this.mission?.fallbackBudget?{...this.mission.fallbackBudget}:null);
+        return chunkTextByCapacity(raw, opts || {});
     }
-    read(page) {
-        const pages=this.chunks();
-        if(!Number.isInteger(page)||page<1||page>pages.length) throw new Error(`Page must be 1..${pages.length}`);
-        this.mission.readPages ||= [];
+    chunks(options = null) {
+        return this.chunkRanges(options).map(r=>r.text);
+    }
+    unreadPages(options = null) {
+        const m=this.mission;if(!m)return [];
+        const ranges=this.chunkRanges(options);
+        if(ranges.length<=1)return [];
+        const covered=mergeRanges(m.readRanges||[]);
+        if(covered.length) return ranges.filter(r=>!rangeCovered(r.start,r.end,covered)).map(r=>r.page);
+        const read=new Set(m.readPages||[]);
+        return ranges.filter(r=>!read.has(r.page)).map(r=>r.page);
+    }
+    recordReadRange(start, end, options = null) {
+        const m=this.mission;if(!m)return;
+        m.readRanges=mergeRanges([...(m.readRanges||[]),[start,end]]);
+        const ranges=this.chunkRanges(options);
+        m.readPages=ranges.filter(r=>rangeCovered(r.start,r.end,m.readRanges)).map(r=>r.page);
+    }
+    read(page, options = null) {
+        const raw=this.raw();
+        const ranges=this.chunkRanges(options);
+        if(!Number.isInteger(page)||page<1||page>ranges.length) throw new Error(`Page must be 1..${ranges.length}`);
+        const entry=ranges[page-1];
+        if(options&&(options.maxTokens||options.maxChars)) {
+            this.mission.fallbackBudget={...(options.maxTokens?{maxTokens:options.maxTokens}:{}),...(options.maxChars?{maxChars:options.maxChars}:{}),...(options.calibration?{calibration:options.calibration}:{})};
+        }
+        this.mission.activePage=page;
+        this.recordReadRange(entry.start,entry.end,options);
         if(!this.mission.readPages.includes(page))this.mission.readPages.push(page);
         this.save();
-        return {page,pages:pages.length,text:pages[page-1],revision:this.mission.revision};
+        return {page,pages:ranges.length,start:entry.start,end:entry.end,totalChars:raw.length,text:entry.text,revision:this.mission.revision};
     }
     syncEdits() {
         const m=this.mission;if(!m)return false;
@@ -141,8 +246,9 @@ export class MissionStore {
         if(m.sourceMissing){m.sourceMissing=false;this.save();}
         const raw=this.raw();if(digest(raw)===m.originalHash)return false;
         if(!raw.trim()) {m.status='needs_input';m.reason='MISSION.md is empty';this.save();return true;}
-        m.pageSize=32768;m.revision++;atomic(path.join(this.root,m.id,`revision-${m.revision}.md`),raw);
-        m.originalHash=digest(raw);m.readPages=[];m.plan=[];m.recent=[];m.failures={};m.cooldowns={};
+        delete m.pageSize;m.fallbackBudget=null;m.activePage=1;
+        m.revision++;atomic(path.join(this.root,m.id,`revision-${m.revision}.md`),raw);
+        m.originalHash=digest(raw);m.readPages=[];m.readRanges=[];m.plan=[];m.recent=[];m.failures={};m.cooldowns={};
         m.reason='';m.retryAt=0;m.recovery=null;
         if(m.status!=='cancelled')m.status='active';
         this.journal('player_file_revision',{revision:m.revision,hash:m.originalHash});this.save();return true;

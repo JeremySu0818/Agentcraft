@@ -94,5 +94,7 @@ export function createModel(profile) {
     const model = new apiMap[profile.api](profile.model, profile.url, profile.params);
     // Capabilities describe this particular configured model, not the adapter.
     if (profile.capabilities) model.capabilities = profile.capabilities;
+    if (profile.context_window != null) model.context_window = profile.context_window;
+    if (profile.max_context_tokens != null) model.max_context_tokens = profile.max_context_tokens;
     return model;
 }

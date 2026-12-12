@@ -356,11 +356,11 @@ export class Prompter {
         return this.task_models.get(id);
     }
 
-    async requestTools(messages, prompt, tools = [], response_format = null, model = this.chat_model, role = 'task') {
+    async requestTools(messages, prompt, tools = [], response_format = null, model = this.chat_model, role = 'task', options = {}) {
         const epoch = this.cancelEpoch, roleEpoch = this.roleEpochs.get(role) || 0;
         await this.checkCooldown();
         let requestMessages = messages;
-        if (this.agent.bot?.entity?.position && this.agent.bot?.inventory) {
+        if (options?.includeFreshState !== false && this.agent.bot?.entity?.position && this.agent.bot?.inventory) {
             const state = await this.replaceStrings('CURRENT STATE (fresh, takes precedence over older observations):\n$STATS\n$INVENTORY', []);
             requestMessages = [...messages, {role:'user',content:state}];
         }
