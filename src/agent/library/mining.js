@@ -1,9 +1,19 @@
+import {interaction} from '../spatial/observe.js';
 import { ensureMiningTool } from './durability.js';
 import pf from 'mineflayer-pathfinder';
 import { actionContext, assertActionOwner, cancellable } from '../action_context.js';
 import { toolResult } from '../tool_result.js';
 
 const failures = new WeakMap();
+// A timed-out route must not win the next nearest-block search.
+export function skipMiningTarget(bot, position, now=Date.now()) {
+    const block=position&&bot.blockAt(position);
+    if(!block||block.name==='air')return;
+    const failed=failures.get(bot)??new Map();
+    failures.set(bot,failed);
+    failed.set(position.toString(),{at:now,ttl:180000,dimension:bot.game.dimension,
+        position,state:block.stateId??block.type,reason:'No target drops'});
+}
 const counts = bot => Object.fromEntries(bot.inventory.items().map(i => [i.name,
     bot.inventory.items().filter(x => x.name === i.name).reduce((sum, x) => sum + x.count, 0)]));
 
@@ -78,14 +88,15 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
     failures.set(bot, failed);
     for (const [key, info] of failed) {
         const current=info.position&&bot.blockAt(info.position);
-        if (now()-info.at>30000 || (current&&(current.stateId??current.type)!==info.state)) failed.delete(key);
+        if (info.dimension!==bot.game.dimension || now()-info.at>(info.ttl??30000) || (current&&(current.stateId??current.type)!==info.state)) failed.delete(key);
     }
     let broken = 0, attempts = 0, blocker = '';
     const confirmed = new Set();
     const attemptedPositions = new Set();
     const perTarget = new Map();
     const interrupt = () => bot.interrupt_code || actionContext(bot)?.signal.aborted;
-    const report = message => bot.emit('mining_progress', {message, broken, requested, type});
+    let position;
+    const report = message => bot.emit('mining_progress', {message, broken, requested, type,position});
     const onBlockUpdate = (oldBlock, newBlock) => {
         if (!oldBlock?.position || !types.has(oldBlock.name) || oldBlock.type === newBlock?.type) return;
         const key = oldBlock.position.toString();
@@ -115,7 +126,8 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
                 : `No reachable ${type} found nearby.`;
             break;
         }
-        const key = target.position.toString();
+        position=target.position;
+        const key = position.toString();
         perTarget.set(key, (perTarget.get(key) || 0) + 1);
         try {
             report(`Approaching ${type}; collected ${broken} of ${requested}.`);
@@ -141,8 +153,9 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
                 // Require a visible face in normal reach. Buried ore first needs a route
                 // next to it; retry the visibility goal after tunnelling, never dig blind.
                 const goal = new pf.goals.GoalLookAtBlock(target.position, bot.world, {reach: 4.0});
+                const reachable=bot.entity?.position?.offset&&bot.world?.raycast&&interaction(bot,target.position,4).canInteract;
                 try {
-                    await cancellable(bot, () => bot.pathfinder.goto(goal), 20000, () => bot.pathfinder.setGoal(null));
+                    if(!reachable)await cancellable(bot, () => bot.pathfinder.goto(goal), 20000, () => bot.pathfinder.setGoal(null));
                 } catch (error) {
                     assertActionOwner(bot);
                     if (error.name !== 'NoPath') throw error;
@@ -180,9 +193,10 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
             blocker = '';
         } catch (error) {
             if (interrupt()) break;
+            report('Mining attempt failed at '+key+': '+error.message);
             blocker = `${type} at ${key}: ${error.message}`;
             if (perTarget.get(key) >= 2) {
-                failed.set(key, {at: now(), reason: error.message,position:target.position,state:target.stateId??target.type});
+                failed.set(key, {at: now(), dimension:bot.game.dimension,ttl:type.endsWith('_ore')||type==='ancient_debris'?180000:30000, reason: error.message,position:target.position,state:target.stateId??target.type});
                 report(`Cannot reach ${type} at ${key}; trying another target.`);
             }
         }

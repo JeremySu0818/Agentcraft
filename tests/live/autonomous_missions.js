@@ -16,7 +16,7 @@ import {sendToolRequest} from '../../src/models/_tool_request.js';
 const live=process.argv.includes('--live-model'),name='MissionSmoke',results=[];
 const fixture=await vanillaFixture(Number(process.env.MC_TEST_PORT||55928));let bot,runtime;
 try {
- setSettings({...rootSettings,host:'127.0.0.1',port:fixture.port,minecraft_version:process.env.MC_TEST_VERSION||'26.3',auth:'offline',world_id:'mission-fixture',tool_narration:'none'});
+ setSettings({...rootSettings,building_tools:true,host:'127.0.0.1',port:fixture.port,minecraft_version:process.env.MC_TEST_VERSION||'26.3',auth:'offline',world_id:'mission-fixture',tool_narration:'none'});
  const {initBot}=await import('../../src/utils/mcdata.js');
  const {ActionManager}=await import('../../src/agent/action_manager.js');
  bot=initBot(name);bot.on('error',e=>console.error('bot',e));await once(bot,'spawn');
@@ -58,7 +58,7 @@ try {
  results.push({name:'physical netherite smithing on 26.3',status:'passed'});console.log(JSON.stringify(results.at(-1)));
  // Inventory capacity: only common trash may move, diamonds stay with the bot.
  await fixture.command('setblock 1 70 -1 chest');await fixture.command(`give ${name} diamond 3`);await fixture.command(`give ${name} cobblestone 2304`);await delay(500);
- const inv=await runCapability(runtime,'manageInventory',{});assert.ok(bot.inventory.items().some(i=>i.name==='diamond'&&i.count===3));assert.ok(bot.inventory.emptySlotCount()>=5,String(inv));
+ const inv=await runCapability(runtime,'manageInventory',{items:['cobblestone']});assert.ok(bot.inventory.items().some(i=>i.name==='diamond'&&i.count===3));assert.ok(bot.inventory.emptySlotCount()>=5,String(inv));
  results.push({name:'inventory cleanup preserves diamonds and records chest',status:'passed'});console.log(JSON.stringify(results.at(-1)));
  assert.ok(store.state.places.some(p=>p.kind==='storage'&&p.contents.some(i=>i.name==='cobblestone')));
  await fixture.command('kill @e[type=item]');
@@ -67,16 +67,16 @@ try {
  await fixture.command(`give ${name} netherrack 2304`);
  await delay(300);
  const cleaned=await runCapability(runtime,'manageInventory',{});
- assert.ok(bot.inventory.emptySlotCount()>=5,JSON.stringify(cleaned));
- assert.ok(observation(bot).inventory.netherrack>=64);
- results.push({name:'surplus block disposal without chest',status:'passed'});console.log(JSON.stringify(results.at(-1)));
+ assert.equal(cleaned.code,'inventory_decision');
+ assert.equal(observation(bot).inventory.netherrack,2304);
+ results.push({name:'automatic cleanup waits for a model item selection',status:'passed'});console.log(JSON.stringify(results.at(-1)));
  await fixture.command('kill @e[type=item]');
  await fixture.command('setblock -1 70 1 crafting_table');
  await fixture.command(`clear ${name}`);
  await fixture.command(`give ${name} oak_planks 8`);
  await fixture.command(`give ${name} iron_ingot 2176`);
  await delay(300);
- const overflow=await runCapability(runtime,'manageInventory',{});
+ const overflow=await runCapability(runtime,'manageInventory',{items:['iron_ingot']});
  assert.ok(bot.inventory.emptySlotCount()>=5,JSON.stringify(overflow));
  assert.ok(store.state.places.some(p=>p.kind==='storage'&&p.contents.some(i=>i.name==='iron_ingot')));
  results.push({name:'automatic chest crafting and useful overflow',status:'passed'});console.log(JSON.stringify(results.at(-1)));
@@ -87,7 +87,7 @@ try {
    await fixture.command('summon item 3 70 0 {Item:{id:"minecraft:diamond",count:9}}');
    await delay(400);
    return 'Simulated missing output';
- },opts=>runCapability(runtime,'manageInventory',opts));
+ },opts=>runCapability(runtime,'manageInventory',{...opts,items:['iron_ingot']}));
  assert.equal(recovered.status,'ok',recovered.text);
  assert.equal(observation(bot).inventory.diamond,9);
  results.push({name:'full inventory then physical pickup of missed drop',status:'passed'});console.log(JSON.stringify(results.at(-1)));
@@ -122,23 +122,42 @@ try {
  const first=await runtime.guardedTool('travelRoute',target,runtime.generation);
  assert.equal(first.status,'partial',JSON.stringify(first));
  const second=await runtime.guardedTool('travelRoute',target,runtime.generation);
- assert.match(String(second),/Reached|Already/,JSON.stringify(second));
+ assert.match(second.text??String(second),/Reached|Within/,JSON.stringify(second));
  results.push({name:'multi-segment surface navigation',status:'passed'});console.log(JSON.stringify(results.at(-1)));
  await fixture.command(`tp ${name} 6.5 70 -1.5`);
  for(const item of ['obsidian 10','cobblestone 4','flint_and_steel'])await fixture.command(`give ${name} ${item}`);
  await delay(300);
- const built=await runtime.guardedTool('buildPortal',{x:5,y:70,z:0},runtime.generation);
- assert.match(String(built),/Verified 10/,JSON.stringify(built));
+ const inspection=JSON.parse(await runCapability(runtime,'surveyEnvironment',{radius:3}));
+ assert.equal(inspection.standingHere.standing,true);
+ assert.ok(inspection.localWalkable.length>0);
+ const preview=JSON.parse(await runCapability(runtime,'previewRoute',{x:6,y:70,z:-2}));
+ assert.equal(preview.computedOnly,true);
+ assert.ok(['success','partial'].includes(preview.status));
+ results.push({name:'text terrain and bounded route preview',status:'passed'});console.log(JSON.stringify(results.at(-1)));
+ const built=await runtime.guardedTool('buildPortal',{x:5,y:70,z:0,requireSky:true},runtime.generation);
+ assert.match(built.text??String(built),/Verified 10/,JSON.stringify(built));
  results.push({name:'physical surface portal construction and ignition',status:'passed'});console.log(JSON.stringify(results.at(-1)));
+ await fixture.command('fill -10 69 -8 -3 69 2 stone');
+ await fixture.command('fill -10 77 -8 -3 77 2 stone');
+ await fixture.command(`tp ${name} -8.5 70 -5.5`);
+ await fixture.command(`give ${name} obsidian 10`);
+ await fixture.command(`give ${name} cobblestone 4`);
+ // A partial frame left by an earlier session. Axis Z, underground under a roof.
+ for(const z of [-6,-5,-4,-3])await fixture.command(`setblock -7 70 ${z} ${z===-6||z===-3?'cobblestone':'obsidian'}`);
+ const resumed=await runtime.guardedTool('buildPortal',{x:-7,y:70,z:-6,axis:'z',requireSky:false},runtime.generation);
+ assert.match(resumed.text??String(resumed),/Verified 10/,JSON.stringify(resumed));
+ assert.ok(store.mission.portalBuilds.some(j=>j.axis==='z'&&j.status==='complete'));
+ results.push({name:'rotated underground portal resumes partial frame',status:'passed'});console.log(JSON.stringify(results.at(-1)));
+ await fixture.command(`tp ${name} 6.5 70 -1.5`);
  const portal=await runtime.guardedTool('enterPortal',{},runtime.generation);
- assert.match(String(portal),/Verified dimension change/);assert.notEqual(bot.game.dimension,'overworld');
+ assert.match(portal.text??String(portal),/Verified dimension change/);assert.notEqual(bot.game.dimension,'overworld');
  assert.ok(store.state.places.some(p=>p.kind==='portal'&&p.dimension==='overworld'));
  assert.ok(store.state.places.some(p=>p.kind==='portal'&&p.dimension===bot.game.dimension));
  results.push({name:'physical nether portal and dimension-tagged return memory',status:'passed'});console.log(JSON.stringify(results.at(-1)));
  for(const [offset,block] of [[4,'gilded_blackstone'],[5,'chest'],[6,'gold_block']])
     await fixture.command(`execute at ${name} run setblock ~${offset} ~ ~ ${block}`);
  await delay(400);
- const survey=JSON.parse(await runtime.guardedTool('scoutBastion',{},runtime.generation));
+ const survey=JSON.parse((await runtime.guardedTool('scoutBastion',{},runtime.generation)).text);
  assert.equal(survey.confirmed,false);assert.ok(survey.candidates.some(c=>c.name==='chest'));
  results.push({name:'Nether candidate detection using staged treasure markers',status:'passed'});console.log(JSON.stringify(results.at(-1)));
  // Death/respawn and a new process must not lose the mission original.

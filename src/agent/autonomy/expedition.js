@@ -1,3 +1,6 @@
+import {provisionPortal} from './portal_materials.js';
+import WalkToCoordinates from '../commands/tools/walk_to_coordinates.js';
+import {sky,stand,interaction} from '../spatial/observe.js';
 import {Vec3} from 'vec3';
 import {toolResult} from '../tool_result.js';
 import {inventory} from './store.js';
@@ -10,10 +13,10 @@ const coords=p=>({x:p.x,y:p.y,z:p.z});
 
 export async function travel(runtime,bot,args) {
     const end=new Vec3(args.x,args.y,args.z),dimension=bot.game.dimension;
-    const tolerance=Math.min(5,Math.max(1,args.closeness??2));
+    const tolerance=Math.min(5,Math.max(.25,args.closeness??1));
     const distance=()=>bot.entity.position.distanceTo(end);
     // One bounded segment per observation. Never route through unknown unloaded terrain.
-    if(distance()<=tolerance)return 'Already at destination '+end;
+    if(distance()<=tolerance)return 'Within requested radius '+tolerance+' of '+end+'; no movement performed. This does not prove block-face access. Position '+bot.entity.position;
     const start=bot.entity.position.clone(),delta=end.minus(start);
     const direction=Math.atan2(delta.z,delta.x);
     const length=Math.min(24,Math.hypot(delta.x,delta.z));
@@ -72,76 +75,150 @@ export async function scout(runtime,bot,remember) {
     return result.status==='blocked'?result:partial('No confirmed bastion. Survey again from '+bot.entity.position+' toward '+JSON.stringify(target));
 }
 
-export function frame(origin) {
+export function frame(origin,axis='x',width=4,height=5) {
     const corners=[],required=[],opening=[],order=[];
-    for(let y=0;y<5;y++)for(let x=0;x<4;x++) {
-        const p=origin.offset(x,y,0);
-        if(y>0&&y<4&&x>0&&x<3){opening.push(p);continue;}
-        const corner=(x===0||x===3)&&(y===0||y===4);
-        (corner?corners:required).push(p);
-        order.push({p,corner});
+    for(let y=0;y<height;y++)for(let u=0;u<width;u++) {
+        const p=axis==='x'?origin.offset(u,y,0):origin.offset(0,y,u);
+        if(y>0&&y<height-1&&u>0&&u<width-1){opening.push(p);continue;}
+        const corner=(u===0||u===width-1)&&(y===0||y===height-1);
+        (corner?corners:required).push(p);order.push({p,corner});
     }
     return {corners,required,opening,order};
 }
-function clearSite(bot,origin) {
-    const top=(bot.game.minY??-64)+(bot.game.height??384);
-    if(origin.y+5>=top)return false;
-    for(let x=0;x<4;x++)for(const z of [-1,0,1]) {
-        const p=origin.offset(x,0,z);
-        if(!safeFloor(bot.blockAt(p.offset(0,-1,0))))return false;
-        for(let y=z===0?5:0;y<top-origin.y;y++)if(!air(bot.blockAt(p.offset(0,y,0))))return false;
-    }
-    const {order,opening}=frame(origin);
-    return order.every(({p,corner})=>{
+export function portalSite(bot,origin,options) {
+    const {axis,width,height,requireSky}=options;
+    const problems=[],geometry=frame(origin,axis,width,height);
+    const required=new Set(geometry.required.map(String));
+    for(const {p,corner} of geometry.order) {
         const b=bot.blockAt(p);
-        return air(b)||b?.name==='obsidian'||(corner&&safeFloor(b));
-    })&&opening.every(p=>air(bot.blockAt(p))||bot.blockAt(p)?.name==='nether_portal');
+        if(!b)problems.push({position:coords(p),reason:'unloaded'});
+        else if(!air(b)&&!(required.has(String(p))&&b.name==='obsidian')&&!(corner&&safeFloor(b)))
+            problems.push({position:coords(p),reason:'frame_obstructed',block:b.name});
+    }
+    for(const p of geometry.opening){
+        const b=bot.blockAt(p);
+        if(!b||!air(b)&&b.name!=='nether_portal')problems.push({position:coords(p),reason:b?'opening_obstructed':'unloaded',block:b?.name});
+    }
+    for(let u=0;u<width;u++)for(const side of [-1,1]){
+        const p=axis==='x'?origin.offset(u,0,side):origin.offset(side,0,u);
+        const standing=stand(bot,p);
+        if(!standing.standing)problems.push({position:coords(p),reason:'approach_unavailable',details:standing});
+        if(requireSky) {
+            const evidence=sky(bot,p.offset(0,2,0));
+            if(evidence.status!=='open')problems.push({position:coords(p),reason:'sky_'+evidence.status,evidence});
+        }
+    }
+    for(const {p} of geometry.order.filter(v=>v.p.y===origin.y))
+        if(!safeFloor(bot.blockAt(p.offset(0,-1,0))))problems.push({position:coords(p),reason:'foundation_missing'});
+    if(requireSky)for(const {p} of geometry.order.filter(v=>v.p.y===origin.y+height-1)){
+        const evidence=sky(bot,p.offset(0,1,0));if(evidence.status!=='open')problems.push({position:coords(p),reason:'sky_'+evidence.status,evidence});
+    }
+    return {valid:problems.length===0,problems};
 }
 export async function buildPortal(runtime,bot,args,remember) {
-    if(!/^(minecraft:)?overworld$/.test(bot.game.dimension))return blocked('Build at the Overworld surface.');
-    const given=['x','y','z'].filter(k=>args[k]!=null);
-    if(given.length&&given.length!==3)return blocked('Provide all three origin coordinates or none.');
+    const dim=bot.game.dimension;
+    if(/^(minecraft:)?the_end$/.test(dim))return blocked('Nether portals cannot activate in the End.');
+    const provided=['x','y','z'].filter(k=>args[k]!=null);
+    if(provided.length&&provided.length!==3)throw new Error('Provide all origin coordinates or none.');
+    const jobs=runtime.store.mission.portalBuilds||=[];
+    const explicit=provided.length===3;
+    const saved=jobs.findLast(j=>j.dimension===dim&&(!explicit||(j.x===args.x&&j.y===args.y&&j.z===args.z))&&
+        (!args.axis||args.axis===j.axis)&&(!args.width||args.width===j.width)&&(!args.height||args.height===j.height));
+    const options={axis:args.axis||saved?.axis||'x',width:args.width??saved?.width??4,
+        height:args.height??saved?.height??5,requireSky:args.requireSky??saved?.requireSky??false};
+    if(!['x','z'].includes(options.axis)||![options.width,options.height].every(Number.isSafeInteger)||
+        options.width<4||options.width>23||options.height<5||options.height>23)throw new Error('Axis x or z; outer width 4..23, height 5..23.');
+    let origin=explicit?new Vec3(args.x,args.y,args.z):saved?new Vec3(saved.x,saved.y,saved.z):null;
     const here=bot.entity.position.floored();
-    let origin=given.length?new Vec3(args.x,args.y,args.z):null;
-    const saved=runtime.store.mission.portalOrigin;
-    if(!origin&&saved)origin=new Vec3(saved.x,saved.y,saved.z);
-    if(!origin) {
-        for(const dz of [2,-2,3,-3,4,-4,5,-5]) {
-            origin=[-1,-2,0,-3,1,-4,2,-5].map(x=>here.offset(x,0,dz)).find(p=>clearSite(bot,p));
+    if(!origin){
+        for(const axis of args.axis?[args.axis]:['x','z']){
+            options.axis=axis;
+            for(const dx of [-2,2,-4,4,0])for(const dz of [-2,2,-4,4,0]){
+                const p=here.offset(dx,0,dz);if(portalSite(bot,p,options).valid){origin=p;break;}
+                if(origin)break;
+            }
             if(origin)break;
         }
     }
-    if(!origin||origin.distanceTo(here)>9||!clearSite(bot,origin))return blocked('Move to a flat sky-open 4×3 site. For a saved frame return to '+(origin||'the surface')+' or specify a new origin.');
-    const {order,opening,required}=frame(origin);
-    runtime.store.mission.portalOrigin=coords(origin);
-    await remember({name:'主世界傳送門施工基準',kind:'portal_site',...coords(origin),note:'沿 X 軸，向上 5 格，Z 固定'});
-    const active=()=>opening.every(p=>bot.blockAt(p)?.name==='nether_portal');
+    if(!origin)return toolResult('blocked','No suitable nearby site. Use surveyEnvironment, select a site, prepare terrain and specify x,y,z.','portal_site');
+    const site=portalSite(bot,origin,options);
+    if(!site.valid)return toolResult('blocked','Site needs preparation. Inspect reported coordinates; obstacles are left for the planner.','portal_site',{site,origin:coords(origin),options});
+    const {order,required,opening}=frame(origin,options.axis,options.width,options.height);
+    let job=saved;
+    if(!job){job={dimension:dim,...coords(origin),...options,placed:[],status:'building'};jobs.push(job);}
+    Object.assign(job,options);job.status='building';
+    runtime.store.mission.portalBuilds=jobs;runtime.store.save();
+    await remember({name:'傳送門施工 '+origin+' '+options.axis,kind:'portal_site',...coords(origin),note:JSON.stringify(options)});
     const intact=()=>required.every(p=>bot.blockAt(p)?.name==='obsidian');
-    if(!active()) {
-        const missing=required.filter(p=>air(bot.blockAt(p))).length;
-        if((inventory(bot).obsidian||0)<missing)return blocked('Need '+missing+' obsidian for remaining frame.');
-        for(const {p,corner} of order) {
+    const active=()=>opening.every(p=>bot.blockAt(p)?.name==='nether_portal'&&
+        (!bot.blockAt(p).getProperties?.().axis||bot.blockAt(p).getProperties().axis===options.axis));
+    const missing=required.filter(p=>bot.blockAt(p)?.name!=='obsidian').length;
+    if(args.gatherMaterials!==false&&!active()) {
+        const excluded=new Set(jobs.filter(j=>j.dimension===dim).flatMap(j=>frame(new Vec3(j.x,j.y,j.z),j.axis,j.width,j.height).order.map(v=>v.p.toString())));
+        // Preserve each construction foundation and both approach strips too.
+        for(const j of jobs.filter(j=>j.dimension===dim))for(let u=-1;u<=j.width;u++)
+            for(let side=-2;side<=2;side++)for(let y=-2;y<=j.height;y++){
+                const p=new Vec3(j.x,j.y,j.z).offset(j.axis==='x'?u:side,y,j.axis==='x'?side:u);
+                excluded.add(p.toString());
+            }
+        const materials=await provisionPortal(runtime,bot,{obsidian:missing,
+            cornerCount:order.filter(v=>v.corner&&air(bot.blockAt(v.p))).length,
+            excluded,radius:Math.max(4,Math.min(64,args.materialRadius??32)),job});
+        runtime.assertCurrent();
+        if(materials.status!=='ok')return {...materials,job};
+        const recheck=portalSite(bot,origin,options);
+        if(!recheck.valid)return toolResult('blocked','Materials acquired; the site changed during provisioning. Inspect and prepare it before resuming.','portal_site',{site:recheck,job});
+    }
+    if((inventory(bot).obsidian||0)<missing)return toolResult('blocked','Need '+missing+' more frame obsidian.','portal_material',{origin:coords(origin),options});
+    const normal=options.axis==='x'?new Vec3(0,0,1):new Vec3(1,0,0);
+    const approach=async p=>{
+        const candidates=[];
+        for(let dy=-4;dy<=0;dy++)for(const side of [-1,1])for(const distance of [1,2]) {
+            const q=p.plus(normal.scaled(side*distance)).offset(0,dy,0);
+            if(stand(bot,q).standing)candidates.push(q);
+        }
+        candidates.sort((a,b)=>a.distanceTo(bot.entity.position)-b.distanceTo(bot.entity.position));
+        for(const q of candidates.slice(0,6)) {
+            if((runtime.agent?.blocked_actions||[]).some(n=>['walkToCoordinates','goToCoordinates'].includes(n.replace(/^!/,''))))
+                return false;
+            // A standard skill may compose the walking primitive even when
+            // the model-facing building tool group is disabled.
+            const result=runtime.agent?.actions?
+                await new WalkToCoordinates().execute(runtime.agent,q.x,q.y,q.z,0,12000):
+                await runtime.execute('walkToCoordinates',{...coords(q),closeness:0,timeoutMs:12000});
+            runtime.assertCurrent();
+            if(bot.entity.position.distanceTo(q.offset(.5,0,.5))<1.5)return true;
+            if(result.status==='cancelled')return false;
+        }
+        return false;
+    };
+    if(!active()){
+        for(const {p,corner} of order){
             runtime.assertCurrent();
             if(!air(bot.blockAt(p)))continue;
-            const inv=inventory(bot);
-            const left=required.filter(q=>air(bot.blockAt(q))).length;
+            const inv=inventory(bot),left=required.filter(q=>bot.blockAt(q)?.name!=='obsidian').length;
             const type=!corner?'obsidian':['cobblestone','dirt','cobbled_deepslate','stone','netherrack'].find(n=>inv[n])||(inv.obsidian>left?'obsidian':null);
-            if(!type)return blocked('Bring solid corner supports or extra obsidian. Resume from '+origin);
-            if(bot.entity.position.distanceTo(p)>4.2)await runtime.execute('goToCoordinates',{x:p.x,y:origin.y,z:p.z+(here.z<p.z?-1:1),closeness:1});
-            await runtime.execute('placeBlockAt',{type,...coords(p)});
-            await runtime.wait(100);
-            if(bot.blockAt(p)?.name!==type)return blocked('Placement not confirmed at '+p+'. Change approach and resume from '+origin);
+            if(!type)return toolResult('blocked','Supply solid corner supports or extra obsidian.','portal_support',{job});
+            if(!await approach(p))return toolResult('blocked','No usable approach for placement. Prepare an access platform.','portal_approach',{target:coords(p),job});
+            const result=await runtime.execute('placeBlockAt',{type,...coords(p)});
+            await runtime.wait(120);
+            if(bot.blockAt(p)?.name!==type)return toolResult('blocked','Placement not confirmed. Inspect exact target and support faces, then resume.','portal_place',{target:coords(p),result,interaction:interaction(bot,p),job});
+            job.placed.push(coords(p));runtime.store.save();
         }
-        if(!intact()||!opening.every(p=>air(bot.blockAt(p))))return blocked('Frame or opening failed verification.');
+        if(!intact()||!opening.every(p=>air(bot.blockAt(p))))return toolResult('blocked','Frame/opening changed. Inspect and repair before ignition.','portal_geometry',{job});
         const lighter=bot.inventory.items().find(i=>i.name==='flint_and_steel');
-        if(!lighter)return blocked('Craft flint_and_steel then resume.');
-        const base=origin.offset(1,0,0);
-        if(bot.entity.position.distanceTo(base)>3)await runtime.execute('goToCoordinates',{...coords(base.offset(0,0,here.z<origin.z?-1:1)),closeness:1});
+        if(!lighter)return blocked('Need flint_and_steel to ignite.');
+        const base=options.axis==='x'?origin.offset(1,0,0):origin.offset(0,0,1);
+        if(!await approach(base))return blocked('No ignition approach.');
         await bot.equip(lighter,'hand');
+        const face=interaction(bot,base).faces.find(f=>f.face==='up'&&f.withinReach&&f.visible);
+        if(!face)return toolResult('blocked','Top face for ignition is occluded or out of reach.','portal_ignition',{interaction:interaction(bot,base),job});
+        await bot.lookAt(new Vec3(face.point.x,face.point.y,face.point.z));
         await bot.activateBlock(bot.blockAt(base),new Vec3(0,1,0),new Vec3(.5,1,.5));
-        for(let n=0;n<20&&!active();n++)await runtime.wait(100);
+        for(let n=0;n<30&&!active();n++)await runtime.wait(100);
     }
-    if(!intact()||!active())return blocked('Ignition not confirmed. Recheck the frame and retry.');
-    await remember({name:'主世界傳送門',kind:'portal',...coords(opening[0])});
-    return 'Verified 10 obsidian and 6 nether_portal blocks at '+origin;
+    if(!intact()||!active())return toolResult('blocked','Ignition not confirmed.','portal_ignition',{job});
+    job.status='complete';runtime.store.save();
+    await remember({name:'傳送門 '+origin+' '+options.axis,kind:'portal',...coords(opening[0]),note:JSON.stringify(options)});
+    return 'Verified '+required.length+' obsidian and '+opening.length+' nether_portal blocks at '+origin;
 }
