@@ -55,8 +55,7 @@ try{
     return create(pack,options);
   };
   const store=new MissionStore(path.join(fixture.dir,'vision-mission'),'test');store.create('描述截圖中左右兩面牆的顏色與中央物件，使用繁體中文。','Tester');
-  store.read(1);store.compile(1,[{kind:'objective',text:'Describe the actual image'}]);
-  store.plan([{id:'see',description:'描述圖片',dependencies:[],sources:['p1r1'],final:true,checks:[{type:'inventory',item:'stone',count:1}]}]);
+  store.read(1);store.setPlan([{id:'see',description:'描述圖片'}]);
   store.mission.recent.push({at:Date.now(),name:'observePosition',args:{},result:{status:'ok',text:'First-person screenshot',attachments:[{type:'image',mimeType:'image/jpeg',path:undergroundFile}]},state:{dimension:bot.game.dimension}});
   const runtime=new MissionRuntime({name:'Vision263',bot,prompter:{profile},actions:{}},{store,request:async(history)=>{
     const [text]=await sendToolRequest(model,[{...history[0],content:'請只看所附圖片，指出左側和右側牆壁的顏色，以及中央物件。請用繁體中文簡短描述。'}],'You describe a screenshot.',[],null,{nativeVision:true});

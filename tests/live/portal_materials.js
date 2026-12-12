@@ -32,7 +32,7 @@ try{
  const built=await runtime.guardedTool('buildPortal',{x:5,y:70,z:0,requireSky:true},runtime.generation);
  assert.equal(built.status,'ok',JSON.stringify(built));assert.match(built.text,/Verified 10/);
  assert.equal(bot.blockAt(new Vec3(3,70,-3)).name,'air');
- assert.ok(store.mission.portalBuilds[0].status==='complete');
+ assert.ok(store.state.portalBuilds[0].status==='complete');
  results.push({name:'buildPortal internally gathers missing deposit obsidian before building',status:'passed'});
  await fixture.command(`clear ${name}`);
  await fixture.command(`tp ${name} 23.5 70 -1.5`);

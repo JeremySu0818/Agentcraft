@@ -74,9 +74,9 @@ verifies frame and opening, activates a reachable top face, and verifies every
 interior portal block. Large frames can require prepared platforms or scaffolds
 within reach. Those requirements are returned to the LLM for planning.
 
-The runtime does not prescribe a netherite progression or infer a template
-reservation from the player's goals. The mission source and model decide skill
-selection, intermediate goals and final requirements.
+The runtime imposes no progression, slot-reserve, or task-completion checks.
+The mission source and model decide skill selection, working plans, resource
+management, and when a mission is complete.
 
 ## Verification limits
 
