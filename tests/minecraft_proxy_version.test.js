@@ -39,8 +39,8 @@ test('proxy ping metadata does not override the explicit client version', { time
     assert.equal((await getServer(host, port, '1.21.11')).version, null);
     await assert.rejects(getServer(host, port, 'auto'), /could not be determined/);
 
-    advertised = '26.3';
-    assert.equal((await getServer(host, port, '1.21.11')).version, '26.3');
+    advertised = '26.4';
+    assert.equal((await getServer(host, port, '1.21.11')).version, '26.4');
     await init(false, 0, false);
     t.after(() => new Promise(resolve => getIO().close(resolve)));
     t.mock.method(AgentProcess.prototype, 'start', () => {});

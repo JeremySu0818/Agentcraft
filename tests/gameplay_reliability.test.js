@@ -41,6 +41,8 @@ test('dig resolves only after an authoritative block update and abort removes li
     const bot = new EventEmitter(), block = {position: new Vec3(1, 64, 1)};
     const packets = [];
     bot._client = {write: (name, packet) => packets.push(packet)};
+    bot.supportFeature = () => false;
+    bot._nextSequence = () => 0;
     bot.digTime = () => 5;
     bot.swingArm = () => {};
     bot.lookAt = () => Promise.resolve();

@@ -1,6 +1,7 @@
 import settings from '../settings.js';
-import prismarineViewer from 'prismarine-viewer';
-const mineflayerViewer = prismarineViewer.mineflayer;
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const mineflayerViewer = (...args) => require('prismarine-viewer/lib/mineflayer')(...args);
 
 export function addBrowserViewer(bot, count_id) {
     if (settings.render_bot_view)

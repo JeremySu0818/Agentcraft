@@ -3,7 +3,8 @@ import { WorldView } from 'prismarine-viewer/viewer/lib/worldView.js';
 import { getBufferFromStream } from 'prismarine-viewer/viewer/lib/simpleUtils.js';
 
 import THREE from 'three';
-import { createCanvas } from 'node-canvas-webgl/lib/index.js';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import fs from 'fs/promises';
 import { Vec3 } from 'vec3';
 import { EventEmitter } from 'events';
@@ -69,6 +70,7 @@ export class Camera extends EventEmitter {
         this.quality = Math.max(1, Math.min(100, this.nativeVision ? (options.quality ?? 85) : 100));
         this.maxContextImages = options.maxContextImages;
         this.viewerVersion = this.nativeVision ? assertSupportedViewerVersion(this.bot.version) : null;
+        const { createCanvas } = require('node-canvas-webgl/lib/index.js');
         this.canvas = createCanvas(this.width, this.height);
         this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas });
         this.viewer = new Viewer(this.renderer);

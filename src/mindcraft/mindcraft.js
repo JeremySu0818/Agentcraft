@@ -89,6 +89,9 @@ export async function createAgent(settings) {
             if (settings.minecraft_version === "auto") {
                 settings.minecraft_version = null;
             }
+            if (!Number.isInteger(settings.port) || settings.port < 0 || settings.port > 65535) {
+                throw new Error('No LAN server found. Open the world to LAN and configure its actual port before starting.');
+            }
             console.warn(`Attempting to connect anyway...`);
         }
 
