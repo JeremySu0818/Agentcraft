@@ -90,9 +90,11 @@ Do not run two bots using the same player/profile simultaneously.
 - `manageInventory` aims for five free slots. Active missions check between
   turns about every 30 seconds when idle and before gathering, digging, looting,
   smelting, crafting, trading or smithing. Long actions can delay the timer.
-  Inventory goal checks and `protectMissionItems` reserve items. Nearby containers
-  receive overflow first. If unavailable, only spare common terrain blocks may
-  be discarded, leaving at least 64 of each discarded type. The agent can craft
+  Item storage and disposal are model decisions. No hardcoded item whitelist,
+  protection list, goal-based item lock or per-type reserve is enforced.
+  Without an explicit selection, maintenance returns inventory_decision.
+  Use discard for chosen items or manageInventory(items=[...]) for storage.
+  Maintenance never autonomously drops items. The agent can craft
   and place a chest on clear solid ground for useful overflow. Missing supplies,
   fully reserved slots or inaccessible storage may require replanning.
   `knownLocations` includes the dimension, coordinates and last observed slot
