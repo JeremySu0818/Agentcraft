@@ -1,7 +1,11 @@
 {
-    "name": "andy",
-
-    "model": "andy/auto/mindcraft",
-    "embedding": "andy/auto/mindcraft"
-
+  "name": "Andy",
+  "model": {
+    "api": "openai",
+    "model": "Qwen4-35B-A3B-Fast",
+    "url": "http://127.0.0.1:8000/v1"
+  },
+  "embedding": false,
+  "tool_narration": "none",
+  "autonomous_missions": true
 }

@@ -1,7 +1,7 @@
 const settings = {
-    "minecraft_version": "1.21.6", // or specific version like "1.21.6"
-    "host": "localhost", // or "localhost", "your.ip.address.here"
-    "port": 55916, // set to -1 to automatically scan for open ports
+    "minecraft_version": "26.3", // or specific version like "1.21.6"
+    "host": "127.0.0.1", // or "localhost", "your.ip.address.here"
+    "port": 25565, // set to -1 to automatically scan for open ports
     "auth": "offline", // or "microsoft"
 
     // the mindserver manages all agents and hosts the UI
@@ -106,9 +106,7 @@ const settings = {
     // Use your model's actual rates; roster entries and decisions can have separate pricing.
     "model_pricing": null,
 
-    // Bounds for one native conversation/task loop, preventing endless attempts.
-    "agent_max_steps": 50, // model turns
-    "agent_max_tool_calls": 80,
+    // Native missions have no cumulative step/tool-call ceiling.
     "max_tool_calls_per_response": 12,
     "log_level": "info",
     "log_module_levels": {},

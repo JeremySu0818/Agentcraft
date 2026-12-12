@@ -38,13 +38,11 @@ export class TaskAgent {
             this.is_running=false;this.currentTaskDescription=null;this.currentStep=0;
         }
     }
-    async runLoop(history,prompt=null,conversation=true,shouldInterrupt=()=>false,maxSteps=settings.agent_max_steps??50) {
-        if(!Number.isSafeInteger(maxSteps)||maxSteps<1) throw new Error('agent_max_steps must be a positive integer');
+    async runLoop(history,prompt=null,conversation=true,shouldInterrupt=()=>false) {
+        // Mission execution has no cumulative step or tool-call cutoff.
         let usedTool=false,noTools=0;
-        let executed=0;
-        const callLimit=settings.agent_max_tool_calls??80;
         const batchLimit=settings.max_tool_calls_per_response??12;
-        if(!Number.isSafeInteger(callLimit)||callLimit<1||!Number.isSafeInteger(batchLimit)||batchLimit<1) throw new Error('Tool call limits must be positive integers');
+        if(!Number.isSafeInteger(batchLimit)||batchLimit<1) throw new Error('Tool call limits must be positive integers');
         const wasRunning=this.is_running;
         this.is_running=true;
         let narrator;
@@ -52,7 +50,7 @@ export class TaskAgent {
             narrator=new ToolNarrator(this.agent,this.source);
             this.narrator=narrator;
             this.requestRole=conversation?'conversation':'task';
-            for(let step=1;step<=maxSteps;step++) {
+            for(let step=1;;step++) {
                 this.currentStep=step;
                 for(const item of this.messageQueue?.drain()||[]) {
                     if(item.type==='cancel') this.cancelTask();
@@ -81,13 +79,13 @@ export class TaskAgent {
                     const control=!conversation&&controls.find(t=>t.function.name===call.name);
                     let result;
                     try {
-                        if(executed>=callLimit||batchExecuted>=batchLimit) {
+                        if(batchExecuted>=batchLimit) {
                             result=toolResult('blocked','This call was NOT executed because the tool-call budget was reached.','tool_budget');
                             history.push({role:'tool',name:call.name,tool_call_id:call.id,content:toolResultText(result)});
                             continue;
                         }
                         if(control) validateArguments(control,call.arguments);
-                        executed++;batchExecuted++;
+                        batchExecuted++;
                         if(!conversation&&call.name==='taskDone') {
                             handoff={work_done:true,chat_response:call.arguments.summary||visible};
                             result=toolResult('ok','Task completion handed to Brain.');
@@ -136,7 +134,6 @@ export class TaskAgent {
                 }
                 await this.agent.history?.save();
                 if(handoff) return {...handoff,steps:step,usedTool};
-                if(executed>=callLimit) return {chat_response:"I'm having trouble finishing this. Could you give me a smaller next step?",steps:step,work_done:false,usedTool};
                 if(!calls.length) {
                     if(conversation) return {chat_response:visible,steps:step,work_done:true,usedTool};
                     if(parsed?.work_done===true) return {chat_response:visible,steps:step,work_done:true,usedTool};
@@ -150,7 +147,7 @@ export class TaskAgent {
                     history.push({role:'user',content:'Continue the next concrete step with native tools, or call taskDone/taskBlocked with evidence.'});
                 } else noTools=0;
             }
-            return {chat_response:this.cancelJob||shouldInterrupt()?'':"I'm having trouble finishing this. Could you give me a smaller next step?",steps:this.currentStep,work_done:false,usedTool};
+            return {chat_response:'',steps:this.currentStep,work_done:false,usedTool};
         } catch(error) {
             if(this.cancelJob||shouldInterrupt()) return {chat_response:'',steps:this.currentStep,work_done:false,usedTool};
             throw error;

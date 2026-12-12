@@ -193,7 +193,8 @@ export class Agent {
                     console.warn('received whisper from other bot??')
                 }
                 else {
-                    let translation = await handleEnglishTranslation(message);
+                    // Mission source must remain the player's exact original text.
+                    let translation = this.agentSystem?.autonomy ? message : await handleEnglishTranslation(message);
                     this.handleMessage(username, translation);
                 }
             } catch (error) {
@@ -219,7 +220,7 @@ export class Agent {
         });
         this.bot.autoEat.enableAuto();
 
-        if (save_data?.self_prompt) {
+        if (save_data?.self_prompt && !this.agentSystem?.autonomy) {
             if (init_message) {
                 this.history.add('system', init_message);
             }
@@ -306,6 +307,7 @@ export class Agent {
                     this.routeResponse(source, `Command '${user_command_name}' does not exist.`);
                     return false;
                 }
+                if (user_command_name === '!stop' && this.agentSystem?.autonomy) await this.agentSystem.autonomy.control('pause');
                 if (['!stop', '!restart', '!clearChat'].includes(user_command_name)) this.agentSystem?.cancelTask();
                 if (user_command_name === '!stop' && !this.agentSystem) this.legacyStopGeneration++;
                 this.routeResponse(source, `*${source} used ${user_command_name.substring(1)}*`);
@@ -325,7 +327,7 @@ export class Agent {
             this.last_sender = source;
 
         // Now translate the message
-        message = await handleEnglishTranslation(message);
+        if(!this.agentSystem?.autonomy) message = await handleEnglishTranslation(message);
         console.log('received message from', source, ':', message);
 
         const checkInterrupt = () => legacyStopGeneration !== this.legacyStopGeneration ||
@@ -579,7 +581,7 @@ export class Agent {
     }
 
     isIdle() {
-        return !this.taskAgent?.is_running && !this.actions.executing;
+        return !this.agentSystem?.autonomy?.running && !this.taskAgent?.is_running && !this.actions.executing;
     }
     
 

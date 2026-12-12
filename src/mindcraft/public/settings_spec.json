@@ -289,16 +289,6 @@
         "default": 120,
         "description": "Maximum duration of a native model request."
     },
-    "agent_max_steps": {
-        "type": "number",
-        "default": 50,
-        "description": "Maximum model turns for a task."
-    },
-    "agent_max_tool_calls": {
-        "type": "number",
-        "default": 80,
-        "description": "Maximum tool calls for a task."
-    },
     "max_tool_calls_per_response": {
         "type": "number",
         "default": 12,

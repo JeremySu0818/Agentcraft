@@ -1,3 +1,4 @@
+import { MissionRuntime } from '../autonomy/runtime.js';
 import { randomUUID } from 'node:crypto';
 import { BrainAgent, brainTools } from './brain.js';
 import { validateArguments } from './structured.js';
@@ -21,6 +22,7 @@ export class AgentSystem {
         this.ready=false;this.lastCheck=now();this.retasks=0;this.lastFingerprint='';this.lastSaid=null;
     }
     cancelTask() {
+        this.autonomy?.interrupt({reason:'Legacy action/control interruption'}).catch(error=>console.warn('Mission interruption:',error.message));
         this.generation++;this.task.cancelTask();this.queue.clear();clearTimeout(this.wakeTimer);this.wakeTimer=null;
         this.agent.prompter?.cancelPending?.();this.pendingWake=null;
         if(this.currentDirective) this.lastDirective={...this.currentDirective,outcome:'stopped'};
@@ -31,7 +33,12 @@ export class AgentSystem {
         await this.agent.history.add('system', note);
         await this.agent.history.save();
     }
-    handleMessage(source,message,shouldInterrupt=()=>false,maxResponses=settings.agent_max_steps??50) {
+    handleMessage(source,message,shouldInterrupt=()=>false,maxResponses=Infinity) {
+        if(this.autonomyFailed)return this.agent.routeResponse(source,'任務狀態初始化失敗，原檔已保留；修復前不會執行新任務。請查看啟動紀錄。');
+        if(this.autonomy) {
+            if(['system',this.agent.name].includes(source)) return Promise.resolve(false);
+            return this.autonomy.handle(source,message);
+        }
         if(maxResponses<=0) return Promise.resolve(false);
         const addressed=message.trim().replace(new RegExp(`^${String(this.agent.name).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}[, ]+`,'i'),'');
         if(/^(?:stop|cancel|stop it|cancel that|stop now)[.!\s]*$/i.test(addressed)) {
@@ -62,8 +69,7 @@ export class AgentSystem {
                 this.task=runner;this.agent.taskAgent=runner;runner.source=source;
                 let result;
                 try {
-                    result=await runner.runLoop(this.agent.history.getHistory(),null,true,interrupted,
-                        Math.min(maxResponses,settings.agent_max_steps??50));
+                    result=await runner.runLoop(this.agent.history.getHistory(),null,true,interrupted);
                 } catch(error) {
                     if(!interrupted()) {
                         console.warn('Native conversation failed:',error.stack||error);
@@ -108,9 +114,7 @@ export class AgentSystem {
                 await this.say(source,"I couldn't work out how to do that. Could you give me a smaller next step?");
             }
             if(!errorText&&!terminal&&!interrupted()) {
-                if(steps+1<(settings.agent_max_steps??50))
-                    return await this.assess(source,'Continue from these supervision-tool results. Assign concrete work, answer the player, or wait if no work remains.',interrupted,attempt,steps+1);
-                await this.say(source,"I'm having trouble finishing this. Could you give me a smaller next step?");
+                return await this.assess(source,'Continue from these supervision-tool results. Assign concrete work, answer the player, or wait if no work remains.',interrupted,attempt,steps+1);
             }
             return Boolean(this.currentDirective);
         }
@@ -226,6 +230,9 @@ export class AgentSystem {
         await this.handleMessage(event.source,`[Supervision event] ${event.message}`,()=>false,1);
     }
     tick() {
+        if(this.autonomyFailed)return;
+        this.autonomy?.tick();
+        if(this.autonomy) return;
         if(!this.ready||!this.agent.prompter.use_brain||!this.currentDirective) return;
         const seconds=this.agent.prompter.profile?.brain_check_in_seconds??settings.brain_check_in_seconds??60;
         if(seconds<=0||this.now()-this.lastCheck<seconds*1000) return;
@@ -248,7 +255,9 @@ export class AgentSystem {
     }
     fingerprint() {return JSON.stringify(this.agent.bot?.inventory?.items()?.map(i=>[i.name,i.count])||[]);}
     snapshot() {return {version:1,goals:this.brain.goals.toJSON(),notes:this.rp.playerNotes,locations:this.agent.memory_bank?.getJson?.(),
-        directive:this.currentDirective,lastDirective:this.lastDirective,scope:this.scope()};}
+        directive:this.currentDirective,lastDirective:this.lastDirective,scope:this.scope(),
+        ...(this.autonomy?.store?.mission?{mission:{id:this.autonomy.store.mission.id,status:this.autonomy.store.mission.status,
+            reason:this.autonomy.store.mission.reason,goals:this.autonomy.store.mission.goals,requests:this.autonomy.store.mission.requests,actions:this.autonomy.store.mission.actions}}:{})};}
     scope() {return `${settings.host}:${settings.port}/${settings.world_id||this.agent.bot?.worldIdentity||'unknown'}/${this.agent.bot?.game?.dimension||'unknown'}`;}
     restore(state, turns = []) {
         if (state?.version === 1) this.saved = state;
@@ -261,6 +270,17 @@ export class AgentSystem {
     }
     onSpawn() {
         this.ready=true;
+        if(this.agent.prompter.profile?.autonomous_missions === true) {
+            try {
+                this.autonomy ||= new MissionRuntime(this.agent);
+                this.autonomy.start();
+                this.agent.bot.once('end',()=>this.autonomy.close());
+            } catch(error) {
+                this.autonomy?.close();this.autonomyFailed=true;
+                console.error('Mission initialization failed (state preserved):',error);
+            }
+            return;
+        }
         if(this.saved) {
             this.brain.goals.restore(this.saved.goals);
             this.rp.playerNotes=Object.assign(Object.create(null),this.saved.notes||{});
