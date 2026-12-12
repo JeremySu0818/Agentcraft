@@ -1,3 +1,4 @@
+import {activityLines} from './activity.js';
 import {remainingUses} from '../library/durability.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -58,7 +59,17 @@ export class MissionStore {
     get mission() { return this.state.missions.find(m=>m.id===this.state.active); }
     journal(type, data={}) {
         fs.mkdirSync(this.root,{recursive:true});
-        fs.appendFileSync(path.join(this.root,'journal.jsonl'),JSON.stringify({at:this.now(),type,mission:this.state.active,...data})+'\n',{mode:0o600});
+        const entry={at:this.now(),type,mission:this.state.active,...data};
+        if(data.type!==undefined){entry.block=data.type;entry.type=type;}
+        fs.appendFileSync(path.join(this.root,'journal.jsonl'),JSON.stringify(entry)+'\n',{mode:0o600});
+        try {
+            const lines=activityLines(entry);
+            if(lines.length)fs.appendFileSync(path.join(this.root,'activity.log'),lines.join('\n')+'\n',{mode:0o600});
+            if(this.printActivity)for(const line of activityLines(entry,{compact:true}))console.log(line);
+        } catch(error) {
+            if(!this.activityWarning)console.warn('Activity log:',error.message);
+            this.activityWarning=true;
+        }
     }
     create(raw, source, originMessageId=null) {
         if(typeof raw!=='string'||!raw.trim()) throw new Error('Mission needs the original player request');
