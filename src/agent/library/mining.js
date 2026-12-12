@@ -171,7 +171,7 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
                     isPlantBase(block, bot.blockAt(block.position.offset(0, -1, 0)))) { excluded.add(key); continue; }
                 await bot.tool.equipForBlock(block);
                 if(bot.game.gameMode!=='creative'&&!await ensureMiningTool(bot,block)) {
-                    blocker='工具耐久剩餘五次以下，請先製作或取得備用工具。';
+                    blocker=`Held tool has no remaining durability to harvest ${block.name}.`;
                     break;
                 }
                 if (bot.game.gameMode !== 'creative' && !block.canHarvest(bot.heldItem?.type)) {
@@ -196,7 +196,7 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
             report('Mining attempt failed at '+key+': '+error.message);
             blocker = `${type} at ${key}: ${error.message}`;
             if (perTarget.get(key) >= 2) {
-                failed.set(key, {at: now(), dimension:bot.game.dimension,ttl:type.endsWith('_ore')||type==='ancient_debris'?180000:30000, reason: error.message,position:target.position,state:target.stateId??target.type});
+                failed.set(key, {at: now(), dimension:bot.game.dimension,ttl:30000, reason: error.message,position:target.position,state:target.stateId??target.type});
                 report(`Cannot reach ${type} at ${key}; trying another target.`);
             }
         }

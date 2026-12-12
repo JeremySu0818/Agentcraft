@@ -399,9 +399,77 @@ export function getItemCraftingRecipes(itemName) {
     return recipes;
 }
 
+const SMELT_OUTPUTS = {
+    ancient_debris: 'netherite_scrap',
+    raw_iron: 'iron_ingot',
+    raw_gold: 'gold_ingot',
+    raw_copper: 'copper_ingot',
+    iron_ore: 'iron_ingot',
+    deepslate_iron_ore: 'iron_ingot',
+    gold_ore: 'gold_ingot',
+    deepslate_gold_ore: 'gold_ingot',
+    nether_gold_ore: 'gold_ingot',
+    copper_ore: 'copper_ingot',
+    deepslate_copper_ore: 'copper_ingot',
+    coal_ore: 'coal',
+    deepslate_coal_ore: 'coal',
+    diamond_ore: 'diamond',
+    deepslate_diamond_ore: 'diamond',
+    emerald_ore: 'emerald',
+    deepslate_emerald_ore: 'emerald',
+    lapis_ore: 'lapis_lazuli',
+    deepslate_lapis_ore: 'lapis_lazuli',
+    redstone_ore: 'redstone',
+    deepslate_redstone_ore: 'redstone',
+    nether_quartz_ore: 'quartz',
+    beef: 'cooked_beef',
+    porkchop: 'cooked_porkchop',
+    mutton: 'cooked_mutton',
+    chicken: 'cooked_chicken',
+    rabbit: 'cooked_rabbit',
+    cod: 'cooked_cod',
+    salmon: 'cooked_salmon',
+    potato: 'baked_potato',
+    kelp: 'dried_kelp',
+    cobblestone: 'stone',
+    stone: 'smooth_stone',
+    cobbled_deepslate: 'deepslate',
+    sand: 'glass',
+    red_sand: 'glass',
+    sandstone: 'smooth_sandstone',
+    red_sandstone: 'smooth_red_sandstone',
+    quartz_block: 'smooth_quartz',
+    basalt: 'smooth_basalt',
+    clay_ball: 'brick',
+    clay: 'terracotta',
+    netherrack: 'nether_brick',
+    wet_sponge: 'sponge',
+    cactus: 'green_dye',
+    chorus_fruit: 'popped_chorus_fruit',
+    sea_pickle: 'lime_dye',
+    resin_clump: 'resin_brick',
+    stone_bricks: 'cracked_stone_bricks',
+    deepslate_bricks: 'cracked_deepslate_bricks',
+    deepslate_tiles: 'cracked_deepslate_tiles',
+    nether_bricks: 'cracked_nether_bricks',
+    polished_blackstone_bricks: 'cracked_polished_blackstone_bricks',
+};
+
+/** Returns the vanilla furnace output item name for a smeltable input, or null. */
+export function getSmeltOutput(itemName) {
+    if (!itemName || typeof itemName !== 'string') return null;
+    const item = itemName.replace(/^minecraft:/, '');
+    if (SMELT_OUTPUTS[item]) return SMELT_OUTPUTS[item];
+    if (/(?:_log|_wood)$/.test(item)) return 'charcoal';
+    const terracotta = item.match(/^(.+)_terracotta$/);
+    if (terracotta && !item.endsWith('_glazed_terracotta')) return `${terracotta[1]}_glazed_terracotta`;
+    if (/^(?:iron|chainmail)_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|horse_armor)$/.test(item)) return 'iron_nugget';
+    if (/^golden_(?:helmet|chestplate|leggings|boots|sword|pickaxe|axe|shovel|hoe|horse_armor)$/.test(item)) return 'gold_nugget';
+    return null;
+}
+
 export function isSmeltable(itemName) {
-    const misc_smeltables = ['ancient_debris', 'beef', 'chicken', 'cod', 'mutton', 'porkchop', 'rabbit', 'salmon', 'tropical_fish', 'potato', 'kelp', 'sand', 'cobblestone', 'clay_ball'];
-    return itemName.includes('raw') || itemName.includes('log') || misc_smeltables.includes(itemName);
+    return Boolean(getSmeltOutput(itemName));
 }
 
 export function getSmeltingFuel(bot) {
