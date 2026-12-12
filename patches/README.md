@@ -96,3 +96,11 @@ allows callers to distinguish Silk Touch from Fortune.
 
 Treat only actual air block names as invisible. A substring check for `air`
 also matched every `*_stairs` block, leaving staircases out of screenshots.
+
+## Prismarine-windows 2.10.0
+
+Minecraft 1.20+ expanded `minecraft:smithing` from 3 slots (2 inputs + output) to
+4 slots (template, base, addition, and output at slot 3, with player inventory
+starting at slot 4). For versions `>= 1.20`, register `minecraft:smithing` with
+`inventory: { start: 4, end: 39 }, slots: 40, craft: 3` so shift-clicks and
+`copyInventory` align with the actual server slots.
