@@ -26,7 +26,12 @@ export class GPT {
         if (hasKey('OPENAI_ORG_ID'))
             config.organization = getKey('OPENAI_ORG_ID');
 
-        config.apiKey = getKey('OPENAI_API_KEY');
+        if (url && !hasKey('OPENAI_API_KEY')) {
+            config.apiKey = 'unused';
+            config.defaultHeaders = { Authorization: null };
+        } else {
+            config.apiKey = getKey('OPENAI_API_KEY');
+        }
 
         this.openai = new OpenAIApi(config);
     }
