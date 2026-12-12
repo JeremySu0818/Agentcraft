@@ -13,21 +13,19 @@ function fixture(){
     return {bot,runtime,items,add};
 }
 
-test('only spare common stacks are discarded, preserving mission resources and one stack',async()=>{
+test('inventory maintenance requests a model decision and never discards by itself',async()=>{
     const {runtime,items,bot,add}=fixture();
-    add('diamond',10);add('granite',7);add('dirt',10);add('cobblestone',9);
-    await manage(runtime,bot);
-    assert.equal(items.length,31);
-    assert.equal(items.filter(i=>i.name==='cobblestone').length,4);
-    assert.equal(items.filter(i=>i.name==='dirt').length,10);
-    assert.equal(items.filter(i=>i.name==='granite').length,7);
+    add('diamond',10);add('granite',7);add('dirt',10);add('tuff',9);
+    const result=await manage(runtime,bot);
+    assert.equal(items.length,36);assert.equal(result.code,'inventory_decision');
 });
-test('model discard cannot bypass reservations',async()=>{
+test('discard accepts model decisions even for goal items, protected notes, equipment and small stacks',async()=>{
     const {runtime,add}=fixture();
-    for(const item_name of ['diamond','netherite_scrap','netherite_ingot','ancient_debris','diamond_pickaxe','obsidian','netherite_upgrade_smithing_template','granite','dirt','cobblestone']) {
+    for(const item_name of ['diamond','netherite_scrap','netherite_ingot','ancient_debris','diamond_pickaxe','obsidian','netherite_upgrade_smithing_template','granite','dirt','cobblestone','tuff']) {
         add(item_name);
-        const result=await withInventory(runtime,'discard',{item_name,num:1},()=>assert.fail());
-        assert.equal(result.code,'protected_item');
+        let executed=false;
+        const result=await withInventory(runtime,'discard',{item_name,num:1},()=>{executed=true;return 'discarded';});
+        assert.ok(executed,item_name);assert.equal(result,'discarded');
     }
 });
 test('preflight runs before mining, exploration, chest, furnace and crafting tools',async()=>{

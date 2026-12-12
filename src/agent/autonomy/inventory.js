@@ -1,38 +1,16 @@
 import {asToolResult,toolResult} from '../tool_result.js';
 import {inventory} from './store.js';
 
-const common=new Set(['cobblestone','cobbled_deepslate','dirt','granite','diorite','andesite','netherrack','gravel']);
-const essential=/diamond|ancient_debris|netherite|smithing_template|obsidian|helmet|chestplate|leggings|boots|sword|axe|shovel|hoe|armor|elytra|shield|bow|trident|mace|bucket|totem|torch|crafting_table|^chest$|shulker_box|bundle/;
-const supplies=/(_log|_wood|_planks|_stem|coal|stick|blaze_rod|lava_bucket|_ingot|_rod)$/;
 const full=text=>toolResult('blocked',text,'inventory_full');
 const key=p=>[p.x,p.y,p.z].join(',');
-export function protectedNames(m,extra=[]) {
-    return new Set([...m?.protectedItems||[],...extra,...(m?.goals||[]).flatMap(g=>
-        (g.checks||[]).map(c=>c.item))].filter(Boolean).map(s=>s.replace(/^minecraft:/,'')));
-}
-export function surplus(bot,protectedItems) {
-    const items=bot.inventory.items();
-    const totals=inventory(bot);
-    return items.filter(i=>common.has(i.name)&&!protectedItems.has(i.name)&&
-        !i.nbt&&!i.components?.length&&totals[i.name]-i.count>=64);
-}
-function candidates(bot,protectedItems) {
-    const items=bot.inventory.items();
-    const kept=new Set();
-    return items.filter(i=>{
-        if(protectedItems.has(i.name)||essential.test(i.name)||i.stackSize===1)return false;
-        if(common.has(i.name)||supplies.test(i.name)||bot.registry.foodsByName?.[i.name]) {
-            if(!kept.has(i.name)){kept.add(i.name);return false;}
-        }
-        return true;
-    }).sort((a,b)=>Number(common.has(b.name))-Number(common.has(a.name)));
-}
-export async function manage(runtime,bot,{keep=[],minimum=5}={}) {
+export async function manage(runtime,bot,{items=[],minimum=5}={}) {
     const {store}=runtime;
     const free=()=>bot.inventory.emptySlotCount();
     if(bot.currentWindow)return full('Close the open window before sorting.');
     if(free()>=minimum)return 'Enough free inventory space.';
-    const protectedItems=protectedNames(store.mission,keep);
+    if(!items.length)return toolResult('blocked','Choose items to store with manageInventory(items=[...]) or discard items you consider unnecessary. No automatic item-value rules apply.','inventory_decision',{inventory:inventory(bot)});
+    const selected=new Set(items.map(name=>name.replace(/^minecraft:/,'')));
+    const candidates=()=>bot.inventory.items().filter(item=>selected.has(item.name));
     const dimension=bot.game.dimension;
     const ids=['chest','trapped_chest','barrel'].map(n=>bot.registry.blocksByName[n]?.id).filter(Number.isInteger);
     const nearby=()=>bot.findBlocks({matching:ids,maxDistance:5,count:16});
@@ -43,17 +21,7 @@ export async function manage(runtime,bot,{keep=[],minimum=5}={}) {
         const positions=nearby();
         const p=positions.find(pos=>!seen.has(key(pos)));
         if(!p) {
-            // Re-evaluate the exact slot after each server update. Never toss a reserved stack.
-            while(free()<minimum) {
-                const item=surplus(bot,protectedItems)[0];
-                if(!item)break;
-                const before=free();
-                await bot.tossStack(item);
-                store.journal('inventory_discard',{item:item.name,count:item.count,dimension});
-                if(free()<=before)break;
-            }
-            if(free()>=minimum)break;
-            if(placed||!candidates(bot,protectedItems).length)return full('No safe overflow slots. Preserve equipment and mission items; use dedicated storage or obtain more space.');
+            if(placed||!candidates().length)return full('No selected items can be stored. Choose different items or a different container.');
             if(!bot.inventory.items().some(i=>i.name==='chest')) {
                 const result=asToolResult(await runtime.execute('craftRecipe',{recipe_name:'chest',num:1}));
                 if(result.status!=='ok'||!bot.inventory.items().some(i=>i.name==='chest'))return full('Need a chest, planks, crafting table and crafting space. '+result.text);
@@ -73,8 +41,8 @@ export async function manage(runtime,bot,{keep=[],minimum=5}={}) {
             continue;
         }
         seen.add(key(p));
-        const blocks=candidates(bot,protectedItems);
-        if(!blocks.length)return full('Only reserved supplies, equipment and protected resources remain.');
+        const blocks=candidates();
+        if(!blocks.length)return full('No selected items remain in the inventory.');
         if(bot.entity.position.distanceTo(p)>4)await runtime.execute('goToCoordinates',{x:p.x,y:p.y,z:p.z,closeness:2});
         if(bot.game.dimension!==dimension)return full('Dimension changed during storage.');
         const window=await bot.openContainer(bot.blockAt(p));
@@ -98,10 +66,10 @@ export async function manage(runtime,bot,{keep=[],minimum=5}={}) {
     return 'Inventory sorted; '+free()+' free slots. See knownLocations for stored items.';
 }
 
-const inputs=new Set(['collectBlocks','digDown','exploreResource','craftRecipe','smeltItem','takeFromChest','viewChest','clearFurnace','smithUpgrade','tradeWithVillager']);
+const inputs=new Set(['buildPortal','collectBlocks','digDown','exploreResource','craftRecipe','smeltItem','takeFromChest','viewChest','clearFurnace','smithUpgrade','tradeWithVillager']);
 const smelt={ancient_debris:'netherite_scrap',raw_iron:'iron_ingot',raw_gold:'gold_ingot',raw_copper:'copper_ingot',
     sand:'glass',cobblestone:'stone',clay_ball:'brick',potato:'baked_potato',kelp:'dried_kelp'};
-function expected(bot,name,args) {
+export function expected(bot,name,args) {
     const clean=s=>s?.replace(/^minecraft:/,'');
     const item=clean(args.item_name);
     if(name==='craftRecipe')return [clean(args.recipe_name)];
@@ -111,6 +79,7 @@ function expected(bot,name,args) {
     const type=clean(args.type);
     const ore=type.replace(/^deepslate_/,'').replace(/_ore$/,'');
     const drops=[type];
+    if(type.endsWith('_ore')&&!type.startsWith('deepslate_'))drops.push('deepslate_'+type);
     if(type.endsWith('_ore'))drops.push(({iron:'raw_iron',gold:'raw_gold',copper:'raw_copper',lapis:'lapis_lazuli',nether_gold:'gold_nugget',nether_quartz:'quartz'})[ore]||ore);
     const aliases={stone:'cobblestone',grass_block:'dirt',deepslate:'cobbled_deepslate',water:'water_bucket',lava:'lava_bucket'};
     if(aliases[type])drops.push(aliases[type]);
@@ -126,11 +95,6 @@ function nearbyDrop(bot,targets) {
 export async function withInventory(runtime,name,args,perform,sort) {
     const bot=runtime.agent.bot;
     const free=()=>bot.inventory?.emptySlotCount?.();
-    if(name==='discard') {
-        const item=args.item_name?.replace(/^minecraft:/,'');
-        if(!common.has(item)||protectedNames(runtime.store.mission).has(item)||!(args.num>0)||
-           !((inventory(bot)[item]||0)-args.num>=64))return toolResult('blocked','Discard denied: keep protected items and one building stack.','protected_item');
-    }
     if(!inputs.has(name)||free()===undefined)return perform();
     const targets=expected(bot,name,args);
     const output=bot.registry?.itemsByName?.[targets[0]];
