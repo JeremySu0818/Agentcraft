@@ -173,3 +173,31 @@ test('verified intermediate resources may be spent while final inventory remains
  const result=await runtime.tool('finishMission',{report:'已完成冶煉'});
  assert.match(result,/已完成冶煉/);assert.equal(store.mission.report,result);
 });
+
+test('repeated approach reports and incidental stone do not hide stalled diamond collection',async t=>{
+ const {agent,bot,store}=setup(t);store.create('採集鑽石','P');
+ let now=1000,stopped=false;
+ agent.actions.currentActionLabel='action:collectBlocks';
+ agent.actions.executing=true;
+ agent.actions.progress={healthy:()=>true};
+ agent.actions.stop=async()=>{stopped=true;};
+ bot.blockAt=()=>({type:20,name:'diamond_ore'});
+ const position={x:1,y:64,z:0};
+ const runtime=new MissionRuntime(agent,{store,now:()=>now});
+ const emit=()=>bot.emit('mining_progress',{type:'diamond_ore',message:'Approaching',position});
+ runtime.tool=async()=>{emit();return new Promise(()=>{});};
+ const attempt=runtime.guardedTool('collectBlocks',{type:'diamond_ore',num:10},0);
+ now+=55000;bot.inventory.slots=[{name:'diamond',count:1}];
+ await new Promise(resolve=>setTimeout(resolve,350));
+ now+=10000;emit();bot.inventory.slots.push({name:'cobblestone',count:5});
+ await new Promise(resolve=>setTimeout(resolve,350));
+ assert.equal(stopped,false);
+ now+=51000;emit();bot.inventory.slots[1].count++;
+ await Promise.race([assert.rejects(attempt,{code:'mining_stalled'}),new Promise((_,reject)=>{
+    const timer=setTimeout(()=>reject(new Error('watchdog did not fire')),1300);t.after(()=>clearTimeout(timer));
+ })]);
+ assert.ok(stopped);assert.equal(bot.listenerCount('mining_progress'),0);
+ assert.equal(store.mission.lastMiningStall.block,'diamond_ore');
+ assert.equal(store.mission.lastMiningStall.target,position);
+ assert.equal(store.mission.status,'active');
+});
