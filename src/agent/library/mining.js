@@ -1,3 +1,4 @@
+import { ensureMiningTool } from './durability.js';
 import pf from 'mineflayer-pathfinder';
 import { actionContext, assertActionOwner, cancellable } from '../action_context.js';
 import { toolResult } from '../tool_result.js';
@@ -156,6 +157,10 @@ export async function collectBlocks(bot, type, requested, {find, pickup, liquid,
                 if (!block || !types.has(block.name) || isUnripeCrop(block) ||
                     isPlantBase(block, bot.blockAt(block.position.offset(0, -1, 0)))) { excluded.add(key); continue; }
                 await bot.tool.equipForBlock(block);
+                if(bot.game.gameMode!=='creative'&&!await ensureMiningTool(bot,block)) {
+                    blocker='工具耐久剩餘五次以下，請先製作或取得備用工具。';
+                    break;
+                }
                 if (bot.game.gameMode !== 'creative' && !block.canHarvest(bot.heldItem?.type)) {
                     blocker = `Missing the required tool to harvest ${block.name}.`;
                     break;
