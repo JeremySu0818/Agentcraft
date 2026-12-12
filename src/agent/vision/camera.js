@@ -63,7 +63,7 @@ export class Camera extends EventEmitter {
         super();
         this.bot = bot;
         this.fp = fp;
-        this.viewDistance = 12;
+        this.viewDistance = options.viewDistance ?? 4;
         this.nativeVision = options.nativeVision === true;
         this.width = Math.max(128, Math.min(1600, this.nativeVision ? (options.width ?? 800) : 800));
         this.height = Math.max(128, Math.min(1024, this.nativeVision ? (options.height ?? 512) : 512));
@@ -87,24 +87,25 @@ export class Camera extends EventEmitter {
 
     async _init () {
         const botPos = this.bot.entity.position;
-        const center = new Vec3(botPos.x, botPos.y+this.bot.entity.height, botPos.z);
+        const center = new Vec3(botPos.x, botPos.y+(this.bot.entity.eyeHeight ?? 1.62), botPos.z);
         this.viewer.setVersion(this.nativeVision ? this.viewerVersion : this.bot.version);
         const worldView = new WorldView(this.bot.world, this.viewDistance, center);
         this.viewer.listen(worldView);
         worldView.listenToBot(this.bot);
         await worldView.init(center);
         this.worldView = worldView;
+        await this.viewer.world.boundsReady;
     }
 
     async capture() {
         await this.ready;
 
-        let center = new Vec3(this.bot.entity.position.x, this.bot.entity.position.y+this.bot.entity.height, this.bot.entity.position.z);
+        let center = new Vec3(this.bot.entity.position.x, this.bot.entity.position.y+(this.bot.entity.eyeHeight ?? 1.62), this.bot.entity.position.z);
         if (!this.nativeVision) this.viewer.camera.position.set(center.x, center.y, center.z);
         await this.worldView.updatePosition(center);
         if (this.nativeVision) await this._waitForRender(20000);
         const position = this.bot.entity.position.clone();
-        center = new Vec3(position.x, position.y + this.bot.entity.height, position.z);
+        center = new Vec3(position.x, position.y + (this.bot.entity.eyeHeight ?? 1.62), position.z);
         const yaw = this.bot.entity.yaw, pitch = this.bot.entity.pitch;
         this.viewer.setFirstPersonCamera(position, yaw, pitch);
         this.viewer.update();
@@ -129,6 +130,21 @@ export class Camera extends EventEmitter {
         catch (error) { console.warn('Screenshot cleanup failed:', error.message); }
         console.log('saved', filename);
         return filename;
+    }
+
+    async close() {
+        if(this.closed)return;this.closed=true;
+        try { await this.ready; } catch {}
+        this.worldView?.removeListenersFromBot?.(this.bot);
+        this.viewer.resetAll();
+        await Promise.all(this.viewer.world.workers.map(worker=>worker.terminate()));
+        try { this.renderer.dispose(); }
+        catch(error) {
+            // Three r128 disposes GPU resources, then calls animation.stop().
+            // No browser animation context is created by this headless camera.
+            if(typeof window!=='undefined'||!String(error.message).includes('cancelAnimationFrame'))throw error;
+        }
+        this.canvas.getContext('webgl')?.getExtension('STACKGL_destroy_context')?.destroy();
     }
 
     async _ensureScreenshotDirectory() {

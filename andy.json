@@ -3,9 +3,14 @@
   "model": {
     "api": "openai",
     "model": "Qwen4-35B-A3B-Fast",
-    "url": "http://127.0.0.1:8000/v1"
+    "url": "http://127.0.0.1:8000/v1",
+    "capabilities": {
+      "tool_image_input": true
+    }
   },
   "embedding": false,
   "tool_narration": "none",
-  "autonomous_missions": true
+  "autonomous_missions": true,
+  "building_tools": true,
+  "native_vision": true
 }

@@ -65,7 +65,7 @@ export function supportsNativeTools(provider) {
 }
 
 export function supportsToolImages(provider) {
-    if (provider?.constructor?.prefix !== 'qwen') return false;
+    if (!['qwen','openai'].includes(provider?.constructor?.prefix)) return false;
     return provider.capabilities?.tool_image_input === true;
 }
 
@@ -93,7 +93,7 @@ export async function sendToolRequest(provider, turns, systemMessage, tools = []
     for (const key of ['tools', 'tool_choice', 'messages', 'stream', 'response_format', 'stop']) delete params[key];
     const history = structuredClone(turns);
     if (buildingTools) compactBuildingInspections(history, maxContextBuildingInspections);
-    // Only the explicitly configured Qwen tool-image format is supported. References
+    // Native images require explicit capability opt-in on a compatible transport. References
     // remain on the in-memory history; base64 exists only in this request copy.
     let remaining = Math.max(0, Math.min(8, Number.isInteger(maxContextImages) ? maxContextImages : 4));
     let bytesRemaining = 8 * 1024 * 1024;

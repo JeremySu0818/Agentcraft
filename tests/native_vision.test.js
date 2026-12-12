@@ -14,7 +14,7 @@ import { supportsToolImages } from '../src/models/_tool_request.js';
 import mcData from 'minecraft-data';
 import { Vec3 } from 'vec3';
 import ChunkColumn from 'prismarine-chunk';
-import { assertSupportedViewerVersion, resolveViewerVersion } from '../src/agent/vision/camera.js';
+import { Camera, assertSupportedViewerVersion, resolveViewerVersion } from '../src/agent/vision/camera.js';
 import { Prompter } from '../src/models/prompter.js';
 import { Ollama } from '../src/models/ollama.js';
 
@@ -399,4 +399,26 @@ test('cancelled Ollama vision requests stop during retry backoff', {timeout: 100
     controller.abort();
     await assert.rejects(request, {name: 'AbortError'});
     assert.equal(attempts, 1);
+});
+
+
+test('headless camera cleanup disposes resources despite the Three animation-context quirk',async()=>{
+    let destroyed=0,terminated=0;
+    const camera=Object.assign(Object.create(Camera.prototype),{
+        ready:Promise.resolve(),bot:{},
+        worldView:{removeListenersFromBot(){}},
+        viewer:{resetAll(){},world:{workers:[{terminate:async()=>{terminated++;}}]}},
+        renderer:{dispose(){throw new TypeError("Cannot read properties of null (reading 'cancelAnimationFrame')");}},
+        canvas:{getContext:()=>({getExtension:()=>({destroy(){destroyed++;}})})}
+    });
+    await camera.close();await camera.close();
+    assert.equal(terminated,1);assert.equal(destroyed,1);
+});
+test('validated OpenAI-compatible endpoints can explicitly opt into native images',()=>{
+    class OpenAICompatible {static prefix='openai';}
+    const provider=new OpenAICompatible();
+    assert.equal(supportsToolImages(provider),false);
+    provider.capabilities={tool_image_input:true};
+    assert.equal(supportsToolImages(provider),true);
+    assert.equal(resolveViewerVersion('26.3'),'26.3');
 });
