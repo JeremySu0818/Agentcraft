@@ -1,5 +1,5 @@
 <div>
-<h1 align="center">🧠Mindcraft CE⛏️</h1>
+<h1 align="center">Agentcraft</h1>
 
 
 <p align="center">Crafting minds for Minecraft with LLMs and <a href="https://prismarinejs.github.io/mineflayer/#/">Mineflayer!</a></p>
