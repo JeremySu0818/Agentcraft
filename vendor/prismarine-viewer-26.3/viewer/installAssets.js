@@ -7,7 +7,8 @@ const { makeTextureAtlas } = require('./lib/atlas')
 const { prepareBlocksStates } = require('./lib/modelsBuilder')
 const { supportedVersions } = require('./lib/version')
 
-const root = path.resolve(__dirname, '../public')
+const root = process.env.AGENTCRAFT_VIEWER_CACHE
+if (!root) throw Error('Missing viewer cache directory')
 const sha1 = 'e877b6a07acd633fb3bb475002175cec036e7b87'
 const checksum = data => crypto.createHash('sha1').update(data).digest('hex')
 const writeJSON = (file, value) => fs.writeFileSync(file, JSON.stringify(value))
@@ -208,7 +209,7 @@ async function main () {
         for (const child of fs.readdirSync(path.join(base, relative))) record(relative + '/' + child, base)
       } else inventory[relative] = stat.size
     }
-    for (const file of ['index.html', 'index.js', 'worker.js']) record(file, root)
+    for (const file of ['index.html', 'index.js', 'worker.js']) record(file, path.resolve(__dirname, '../public'))
     for (const file of ['worldBounds.json', 'blocksStates/26.3.json', 'textures/26.3.png', 'textures/26.3']) record(file, stage)
     for (const file of fs.readdirSync(stage)) fs.cpSync(path.join(stage, file), path.join(root, file), { recursive: true })
     writeJSON(path.join(stage, '26.3-files.json'), inventory)

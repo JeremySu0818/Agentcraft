@@ -73,3 +73,15 @@ socket.on('version', (version) => {
     }
   })
 })
+
+// A headless client explicitly requests a frame after geometry workers finish.
+if (location.search === '?camera') {
+  window.captureFrame = ({ position, yaw, pitch, eyeHeight, quality }) => {
+    if (controls || !viewer.world.material?.map || viewer.world.sectionsOutstanding.size) return null
+    viewer.setFirstPersonCamera(position, yaw, pitch)
+    viewer.camera.position.set(position.x, position.y + eyeHeight, position.z)
+    viewer.update()
+    renderer.render(viewer.scene, viewer.camera)
+    return renderer.domElement.toDataURL('image/jpeg', quality / 100)
+  }
+}

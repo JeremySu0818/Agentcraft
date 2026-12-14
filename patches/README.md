@@ -1,12 +1,12 @@
 # Minecraft movement patches
 
-Movement dependencies are pinned in `package-lock.json`. `npm ci` applies these
+Movement dependencies are pinned in `package-lock.json`. `npm run build` applies these
 patches automatically and fails if a patch no longer applies. After upgrading a
 patched package, compare its upstream source before rebasing or removing the patch.
 
 ## Pathfinder 2.4.5
 
-This is the latest published npm release checked on September 30, 2026. The patch
+The patch
 backports the following changes from PrismarineJS master:
 
 - [Unreachable and partial path results, and idle stop handling](https://github.com/PrismarineJS/mineflayer-pathfinder/pull/375)
@@ -104,3 +104,14 @@ Minecraft 1.20+ expanded `minecraft:smithing` from 3 slots (2 inputs + output) t
 starting at slot 4). For versions `>= 1.20`, register `minecraft:smithing` with
 `inventory: { start: 4, end: 39 }, slots: 40, craft: 3` so shift-clicks and
 `copyInventory` align with the actual server slots.
+
+## 26.3 source register
+
+The compatibility deltas are applied to registry releases at build time. Rebase each against the corresponding upstream release and retire after the same live checks pass without it.
+
+- [mineflayer](https://github.com/suisarbre/mineflayer/commit/ad4af12611fd55309bb387b2b416212bffb0eddf), plus [teamRemoved](https://github.com/PrismarineJS/mineflayer/commit/d8a1f45)
+- [minecraft-protocol](https://github.com/suisarbre/node-minecraft-protocol/commit/3473413d32ee09af55aa77579000391be3bb9753)
+- [prismarine-chunk](https://github.com/suisarbre/prismarine-chunk/commit/a96fd7050163b5ae3cbce240deab453a03cd3bc2)
+- [prismarine-physics](https://github.com/PrismarineJS/prismarine-physics/commit/1667e81126f6bc372510b8a60d429948c7cdfe4e)
+- [pathfinder](https://github.com/PrismarineJS/mineflayer-pathfinder/commit/0eb15c14c441df8a93501430ff42c2130cc11ec9), including the movement search improvements, waterlogged blocks and shore exits
+- The viewer fix above is carried in the source overlay. Its README and THIRD_PARTY.md record provenance. See the upstream review ledger under docs.

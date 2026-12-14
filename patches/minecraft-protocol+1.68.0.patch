@@ -1,0 +1,353 @@
+diff --git a/node_modules/minecraft-protocol/src/client/chat.js b/node_modules/minecraft-protocol/src/client/chat.js
+--- a/node_modules/minecraft-protocol/src/client/chat.js
++++ b/node_modules/minecraft-protocol/src/client/chat.js
+@@ -382,6 +382,7 @@
+   function getAcknowledgements () {
+     let acc = 0
+     const acknowledgements = []
++    const lastSeenMessages = []
+
+     for (let i = 0; i < client._lastSeenMessages.capacity; i++) {
+       const idx = (client._lastSeenMessages.offset + i) % 20
+@@ -389,6 +390,7 @@
+       if (message) {
+         acc |= 1 << i
+         acknowledgements.push(message.signature)
++        lastSeenMessages.push(message)
+         message.pending = false
+       }
+     }
+@@ -400,7 +402,8 @@
+
+     return {
+       acknowledgements,
+-      acknowledged: bitset
++      acknowledged: bitset,
++      checksum: computeChatChecksum(lastSeenMessages)
+     }
+   }
+
+@@ -411,7 +414,7 @@
+     if (message.startsWith('/')) {
+       const command = message.slice(1)
+       if (mcData.supportFeature('useChatSessions')) { // 1.19.3+
+-        const { acknowledged, acknowledgements } = getAcknowledgements()
++        const { acknowledged, acknowledgements, checksum } = getAcknowledgements()
+         const canSign = client.profileKeys && client._session
+         const chatPacket = {
+           command,
+@@ -419,7 +422,7 @@
+           salt: options.salt,
+           argumentSignatures: canSign ? signaturesForCommand(command, options.timestamp, options.salt, options.preview, acknowledgements) : [],
+           messageCount: client._lastSeenMessages.pending,
+-          checksum: computeChatChecksum(client._lastSeenMessages), // 1.21.5+
++          checksum, // 1.21.5+
+           acknowledged
+         }
+         client.write((mcData.supportFeature('seperateSignedChatCommandPacket') && canSign) ? 'chat_command_signed' : 'chat_command', chatPacket)
+@@ -444,14 +447,14 @@
+     }
+
+     if (mcData.supportFeature('useChatSessions')) {
+-      const { acknowledgements, acknowledged } = getAcknowledgements()
++      const { acknowledgements, acknowledged, checksum } = getAcknowledgements()
+       client.write('chat_message', {
+         message,
+         timestamp: options.timestamp,
+         salt: options.salt,
+         signature: (client.profileKeys && client._session) ? client.signMessage(message, options.timestamp, options.salt, undefined, acknowledgements) : undefined,
+         offset: client._lastSeenMessages.pending,
+-        checksum: computeChatChecksum(client._lastSeenMessages), // 1.21.5+
++        checksum, // 1.21.5+
+         acknowledged
+       })
+       client._lastSeenMessages.pending = 0
+diff --git a/node_modules/minecraft-protocol/src/client/play.js b/node_modules/minecraft-protocol/src/client/play.js
+--- a/node_modules/minecraft-protocol/src/client/play.js
++++ b/node_modules/minecraft-protocol/src/client/play.js
+@@ -69,7 +69,8 @@
+         skinParts: clientSettings.skinParts ?? 127,
+         mainHand: clientSettings.mainHand ?? 1,
+         enableTextFiltering: clientSettings.enableTextFiltering ?? false,
+-        enableServerListing: clientSettings.enableServerListing ?? true
++        enableServerListing: clientSettings.enableServerListing ?? true,
++        particleStatus: clientSettings.particleStatus ?? 'all'
+       })
+       client.once('select_known_packs', () => {
+         client.write('select_known_packs', { packs: [] })
+diff --git a/node_modules/minecraft-protocol/src/client/tcp_dns.js b/node_modules/minecraft-protocol/src/client/tcp_dns.js
+--- a/node_modules/minecraft-protocol/src/client/tcp_dns.js
++++ b/node_modules/minecraft-protocol/src/client/tcp_dns.js
+@@ -11,7 +11,9 @@
+       // Use stream if provided
+       if (options.stream) {
+         client.setSocket(options.stream)
+-        client.emit('connect')
++        // Defer so listeners registered after options.connect() (e.g. setProtocol,
++        // which starts the handshake) still see the event
++        process.nextTick(() => client.emit('connect'))
+         return
+       }
+
+diff --git a/node_modules/minecraft-protocol/src/datatypes/compiler-minecraft.js b/node_modules/minecraft-protocol/src/datatypes/compiler-minecraft.js
+--- a/node_modules/minecraft-protocol/src/datatypes/compiler-minecraft.js
++++ b/node_modules/minecraft-protocol/src/datatypes/compiler-minecraft.js
+@@ -71,7 +71,8 @@
+   }
+     `.trim())
+     }],
+-    lpVec3: ['native', minecraft.lpVec3[0]]
++    lpVec3: ['native', minecraft.lpVec3[0]],
++    entityDelta: ['native', minecraft.entityDelta[0]]
+   },
+   Write: {
+     varlong: ['native', minecraft.varlong[1]],
+@@ -111,7 +112,7 @@
+ if (${baseName} != null) {
+   offset = ${compiler.callType(`${baseName} + 1`, 'varint')}
+ } else if (${otherwiseName}) {
+-  offset += 1
++  offset = ${compiler.callType(0, 'varint')}
+   offset = ${compiler.callType(`${otherwiseName}`, opts.otherwise.type)}
+ } else {
+   throw new Error('registryEntryHolder type requires "${baseName}" or "${otherwiseName}" fields to be set')
+@@ -137,7 +138,8 @@
+ return offset
+     `.trim())
+     }],
+-    lpVec3: ['native', minecraft.lpVec3[1]]
++    lpVec3: ['native', minecraft.lpVec3[1]],
++    entityDelta: ['native', minecraft.entityDelta[1]]
+   },
+   SizeOf: {
+     varlong: ['native', minecraft.varlong[2]],
+@@ -197,6 +199,7 @@
+ return size
+       `.trim())
+     }],
+-    lpVec3: ['native', minecraft.lpVec3[2]]
+-  }
+-}
++    lpVec3: ['native', minecraft.lpVec3[2]],
++    entityDelta: ['native', minecraft.entityDelta[2]]
++  }
++}
+diff --git a/node_modules/minecraft-protocol/src/datatypes/minecraft.js b/node_modules/minecraft-protocol/src/datatypes/minecraft.js
+--- a/node_modules/minecraft-protocol/src/datatypes/minecraft.js
++++ b/node_modules/minecraft-protocol/src/datatypes/minecraft.js
+@@ -13,9 +13,104 @@
+   restBuffer: [readRestBuffer, writeRestBuffer, sizeOfRestBuffer],
+   entityMetadataLoop: [readEntityMetadata, writeEntityMetadata, sizeOfEntityMetadata],
+   topBitSetTerminatedArray: [readTopBitSetTerminatedArray, writeTopBitSetTerminatedArray, sizeOfTopBitSetTerminatedArray],
+-  lpVec3: [readLpVec3, writeLpVec3, sizeOfLpVec3]
++  lpVec3: [readLpVec3, writeLpVec3, sizeOfLpVec3],
++  entityDelta: [readEntityDelta, writeEntityDelta, sizeOfEntityDelta]
+ }
+ const PartialReadError = require('protodef').utils.PartialReadError
++
++// 26.3+ ClientboundMoveEntityPacket ("rel_entity_move" / "entity_move_look") delta encoding.
++//
++// Mojang replaced the old flat 3x-i16 delta with VecDelta, a packed `properties` varint
++// (bit 0 = onGround, remaining bits = stepCount) followed by either:
++//  - stepCount <= 0: the old flat format, 3x i16 (dX, dY, dZ) -- the common case when the
++//    entity moved every tick, which is why this bug only shows up with several entities/ticks
++//    skipped at once.
++//  - stepCount > 0: `stepCount` DeltaStep entries, each read in wire order as
++//    {ticks: varint, dX: i16, dY: i16, dZ: i16} -- these are chained deltas for smoother
++//    client-side interpolation (each step's delta is relative to the position produced by
++//    applying the previous step, not to the original base).
++//
++// Confirmed by decompiling VecDelta.read()/write() and ClientboundMoveEntityPacket's
++// packProperties/unpackProperties/unpackStepCount in the real 26.3 server jar.
++//
++// Parsed shape (uniform regardless of wire variant so downstream code never has to branch):
++//   { onGround: boolean, steps: [{ dX, dY, dZ, ticks }, ...] }
++// For the flat/Linear wire format this is always a single-element array with ticks: 0.
++function readEntityDelta (buffer, offset) {
++  let cursor = offset
++  const props = readVarInt(buffer, cursor)
++  cursor += props.size
++  const onGround = (props.value & 1) !== 0
++  const stepCount = props.value >>> 1
++
++  const steps = []
++  if (stepCount <= 0) {
++    if (cursor + 6 > buffer.length) throw new PartialReadError('Unexpected buffer end while reading entityDelta (linear)')
++    steps.push({
++      dX: buffer.readInt16BE(cursor),
++      dY: buffer.readInt16BE(cursor + 2),
++      dZ: buffer.readInt16BE(cursor + 4),
++      ticks: 0
++    })
++    cursor += 6
++  } else {
++    for (let i = 0; i < stepCount; i++) {
++      const ticksResult = readVarInt(buffer, cursor)
++      cursor += ticksResult.size
++      if (cursor + 6 > buffer.length) throw new PartialReadError('Unexpected buffer end while reading entityDelta (stepped)')
++      steps.push({
++        dX: buffer.readInt16BE(cursor),
++        dY: buffer.readInt16BE(cursor + 2),
++        dZ: buffer.readInt16BE(cursor + 4),
++        ticks: ticksResult.value
++      })
++      cursor += 6
++    }
++  }
++
++  return { value: { onGround, steps }, size: cursor - offset }
++}
++
++function writeEntityDelta (value, buffer, offset) {
++  const { onGround, steps } = value
++  const useLinear = steps.length === 1 && steps[0].ticks === 0
++  const stepCount = useLinear ? 0 : steps.length
++  const properties = (onGround ? 1 : 0) | (stepCount << 1)
++
++  offset = writeVarInt(properties, buffer, offset)
++  if (useLinear) {
++    buffer.writeInt16BE(steps[0].dX, offset)
++    buffer.writeInt16BE(steps[0].dY, offset + 2)
++    buffer.writeInt16BE(steps[0].dZ, offset + 4)
++    offset += 6
++  } else {
++    for (const step of steps) {
++      offset = writeVarInt(step.ticks, buffer, offset)
++      buffer.writeInt16BE(step.dX, offset)
++      buffer.writeInt16BE(step.dY, offset + 2)
++      buffer.writeInt16BE(step.dZ, offset + 4)
++      offset += 6
++    }
++  }
++  return offset
++}
++
++function sizeOfEntityDelta (value) {
++  const { onGround, steps } = value
++  const useLinear = steps.length === 1 && steps[0].ticks === 0
++  const stepCount = useLinear ? 0 : steps.length
++  const properties = (onGround ? 1 : 0) | (stepCount << 1)
++
++  let size = sizeOfVarInt(properties)
++  if (useLinear) {
++    size += 6
++  } else {
++    for (const step of steps) {
++      size += sizeOfVarInt(step.ticks) + 6
++    }
++  }
++  return size
++}
+
+ function readVarLong (buffer, offset) {
+   return readVarInt(buffer, offset)
+diff --git a/node_modules/minecraft-protocol/src/server/chat.js b/node_modules/minecraft-protocol/src/server/chat.js
+--- a/node_modules/minecraft-protocol/src/server/chat.js
++++ b/node_modules/minecraft-protocol/src/server/chat.js
+@@ -61,8 +61,15 @@
+     try {
+       const unwrapped = pending.unwrap(packet.offset, packet.acknowledged)
+
++      if (client.supportFeature('chatGlobalIndexAndChecksum') && options.enforceChatChecksum && packet.checksum !== undefined) {
++        const expectedChecksum = computeChatChecksum(unwrapped.map(signature => ({ signature })))
++        if (packet.checksum !== 0 && packet.checksum !== expectedChecksum) {
++          throw new VerificationError('Invalid chat acknowledgement checksum')
++        }
++      }
++
+       const length = Buffer.byteLength(packet.message, 'utf8')
+-      const acknowledgements = unwrapped.length > 0 ? ['i32', unwrapped.length, 'buffer', Buffer.concat(...unwrapped)] : ['i32', 0]
++      const acknowledgements = unwrapped.length > 0 ? ['i32', unwrapped.length, 'buffer', Buffer.concat(unwrapped)] : ['i32', 0]
+
+       const signable = concat('i32', 1, 'UUID', client.uuid, 'UUID', client._session.uuid, 'i32', client._session.index++, 'i64', packet.salt, 'i64', packet.timestamp / 1000n, 'i32', length, 'pstring', packet.message, ...acknowledgements)
+       const valid = crypto.verify('RSA-SHA256', signable, client.profileKeys.public, packet.signature)
+@@ -105,14 +112,6 @@
+     }
+     lastTimestamp = packet.timestamp
+
+-    // Validate checksum for 1.21.5+
+-    if (client.supportFeature('chatGlobalIndexAndChecksum') && options.enforceChatChecksum && packet.checksum !== undefined) {
+-      const expectedChecksum = computeChatChecksum(client._lastSeenMessages || [])
+-      if (packet.checksum !== 0 && packet.checksum !== expectedChecksum) {
+-        return raise('multiplayer.disconnect.chat_validation_failed')
+-      }
+-    }
+-
+     // Checks here: 1) make sure client can chat, 2) chain/session is OK, 3) signature is OK, 4) log if expired
+     if (client.settings.disabledChat) return raise('chat.disabled.options')
+     if (client.supportFeature('chainedChatWithHashing')) validateMessageChain(packet) // 1.19.1
+@@ -124,7 +123,7 @@
+   // Client will occasionally send a list of seen messages to the server, here we listen & check chain validity
+   client.on('message_acknowledgement', (packet) => {
+     if (client.supportFeature('useChatSessions')) {
+-      const valid = client._lastSeenMessages.applyOffset(packet.count)
++      const valid = pending.applyOffset(packet.count)
+       if (!valid) {
+         raise('multiplayer.disconnect.chat_validation_failed')
+         if (!options.hideErrors) console.error(client.address, 'disconnected because', VerificationError('Failed to validate message acknowledgements'))
+@@ -170,7 +169,7 @@
+   // On 1.19.1+, outbound messages from server (client->SERVER->players) are logged so we can verify
+   // the last seen message field in inbound chat packets
+   client.logSentMessageFromPeer = (chatPacket) => {
+-    if (!options.enforceSecureProfile || !server.features.signedChat) return // nothing signable
++    if (!options.enforceSecureProfile || !client.supportFeature('signedChat')) return // nothing signable
+
+     pending.add(chatPacket.senderUuid, chatPacket.signature, chatPacket.timestamp)
+     if (pending.length > 4096) {
+diff --git a/node_modules/minecraft-protocol/src/server/login.js b/node_modules/minecraft-protocol/src/server/login.js
+--- a/node_modules/minecraft-protocol/src/server/login.js
++++ b/node_modules/minecraft-protocol/src/server/login.js
+@@ -184,7 +184,8 @@
+     client.write('success', {
+       uuid: client.uuid,
+       username: client.username,
+-      properties: []
++      properties: [],
++      sessionId: crypto.randomUUID() // added to packet_success in 26.2 (protocol 776); ignored by protodef on older versions' schemas
+     })
+     if (client.supportFeature('hasConfigurationState')) {
+       client.once('login_acknowledged', onClientLoginAck)
+diff --git a/node_modules/minecraft-protocol/src/transforms/compression.js b/node_modules/minecraft-protocol/src/transforms/compression.js
+--- a/node_modules/minecraft-protocol/src/transforms/compression.js
++++ b/node_modules/minecraft-protocol/src/transforms/compression.js
+@@ -3,6 +3,11 @@
+ const [readVarInt, writeVarInt, sizeOfVarInt] = require('protodef').types.varint
+ const zlib = require('zlib')
+ const Transform = require('readable-stream').Transform
++
++// The protocol caps the uncompressed size of a packet at 2^23 bytes (8 MiB). A compressed
++// packet that declares — or inflates to — more than this is rejected, so a malicious peer
++// cannot force an unbounded synchronous allocation (a "decompression bomb"). See #664.
++const MAX_UNCOMPRESSED_LENGTH = 8388608 // 2 ** 23
+
+ module.exports.createCompressor = function (threshold) {
+   return new Compressor(threshold)
+@@ -53,9 +58,15 @@
+     if (value === 0) {
+       this.push(chunk.slice(size))
+       return cb()
++    } else if (value > MAX_UNCOMPRESSED_LENGTH) {
++      // Declared uncompressed length exceeds the protocol maximum; refuse to inflate.
++      if (!this.hideErrors) {
++        console.error('uncompressed length ' + value + ' exceeds maximum of ' + MAX_UNCOMPRESSED_LENGTH)
++      }
++      return cb()
+     } else {
+       try {
+-        const newBuf = zlib.unzipSync(chunk.slice(size), { finishFlush: 2 })
++        const newBuf = zlib.unzipSync(chunk.slice(size), { maxOutputLength: MAX_UNCOMPRESSED_LENGTH, finishFlush: 2 })
+         if (newBuf.length !== value && !this.hideErrors) {
+           console.error('uncompressed length should be ' + value + ' but is ' + newBuf.length)
+         }
+diff --git a/node_modules/minecraft-protocol/src/version.js b/node_modules/minecraft-protocol/src/version.js
+--- a/node_modules/minecraft-protocol/src/version.js
++++ b/node_modules/minecraft-protocol/src/version.js
+@@ -1,6 +1,6 @@
+ 'use strict'
+
+ module.exports = {
+-  defaultVersion: '26.1',
+-  supportedVersions: ['1.7', '1.8.8', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.5', '1.17.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1']
++  defaultVersion: '26.3',
++  supportedVersions: ['1.7', '1.8.8', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.5', '1.17.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1', '26.3']
+ }

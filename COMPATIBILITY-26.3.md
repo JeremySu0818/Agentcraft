@@ -1,33 +1,9 @@
-# Experimental Minecraft Java 26.3 support
+# Minecraft Java 26.3 compatibility
 
-This checkout integrates unreleased PrismarineJS pull requests. It is not an
-upstream-supported release. Dependency commits are pinned in package.json and
-package-lock.json. The Minecraft data overlay comes from suisarbre/minecraft-data
-commit 312f3cada17a7d9e2e1a1834fe26f17296163096; the upstream README declares the data MIT licensed.
+Agentcraft uses registry releases plus a tested set of compatibility changes. This is a downstream integration. See [PrismarineJS discussion 4190](https://github.com/PrismarineJS/mineflayer/discussions/4190) and the [patch register](patches/README.md).
 
-`npm ci` installs the pinned dependencies, applies the version-data overlay,
-regenerates the data loader and applies the existing movement/inventory patches.
-Node 22.13+ and Java 25 are required. Native canvas/gl dependencies require their
-normal platform build dependencies.
+The developer build applies every patch, copies the 26.3 data overlay, regenerates the minecraft-data loader and compiles the viewer. Consumer installs use these prepared files. Replacing the runtime's protocol, chunk, physics or item packages separately can break the registry. A plain npm ci in a source checkout must be followed by npm run build.
 
-The example model is Qwen4-35B-A3B-Fast through an OpenAI-compatible endpoint.
-Set the model URL in `andy.json` to your own endpoint before startup.
-Custom OpenAI endpoints can omit a key: the adapter then omits Authorization.
-Embedding calls are disabled because no embedding model was supplied.
+The agent requires Node.js. A **local test server** needs Java 25 and a vanilla 26.3 server jar. To run the isolated live suites, see [release checks](INSTALL-STATUS.md). Use a server you are authorized to operate. Microsoft authentication requires a separately licensed account. Offline mode is intended for private test servers.
 
-Start with `npm start`. Open a Minecraft 26.3 world to LAN first. Use LAN port 25565.
-The bot connects as Andy and does not require a server-side protocol proxy.
-Keep the HTTP control UI on its default local interface.
-
-Verification commands:
-
-```
-npm test
-MC_TEST_VERSION=26.3 MC_TEST_JAVA=java MC_TEST_SERVER_JAR=/path/to/server.jar npm run test:live:mining
-```
-
-The live harness creates a separate flat test world bound to localhost, accepts
-the Minecraft EULA for that test instance and exercises mining without LLM calls.
-Do not interpret successful protocol loading as gameplay validation. Check the
-live results and model-directed gameplay separately. Mod-specific blocks and
-mechanics are not guaranteed to work.
+Automatic detection uses the advertised Minecraft version. When a translating proxy advertises no version or an unsupported one, select the actual client protocol explicitly. The connection check rejects a known conflicting supported version. Configure a distinct world_id when server identity metadata is unavailable or two worlds deliberately share a seed.

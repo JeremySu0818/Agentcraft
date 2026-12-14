@@ -1,21 +1,10 @@
-import { Viewer } from 'prismarine-viewer/viewer/lib/viewer.js';
-import { WorldView } from 'prismarine-viewer/viewer/lib/worldView.js';
-import { getBufferFromStream } from 'prismarine-viewer/viewer/lib/simpleUtils.js';
-
-import THREE from 'three';
-import { createRequire } from 'node:module';
-const require = createRequire(import.meta.url);
-import fs from 'fs/promises';
-import { Vec3 } from 'vec3';
-import { EventEmitter } from 'events';
+import { chromium } from 'playwright-core';
+import { startViewer, browserOptions } from './browser_viewer.js';
+import fs from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { getVersion } from 'prismarine-viewer/viewer/lib/version.js';
-
-import worker_threads from 'worker_threads';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-global.Worker = worker_threads.Worker;
-// Prismarine Viewer's entity renderer expects the same global as its headless entry point.
-global.THREE = THREE;
 
 const screenshotName = /^screenshot_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z(?:_[0-9a-f-]{36})?\.jpg$/i;
 
@@ -70,61 +59,42 @@ export class Camera extends EventEmitter {
         this.quality = Math.max(1, Math.min(100, this.nativeVision ? (options.quality ?? 85) : 100));
         this.maxContextImages = options.maxContextImages;
         this.viewerVersion = this.nativeVision ? assertSupportedViewerVersion(this.bot.version) : null;
-        const { createCanvas } = require('node-canvas-webgl/lib/index.js');
-        this.canvas = createCanvas(this.width, this.height);
-        this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas });
-        this.viewer = new Viewer(this.renderer);
-        this.initError = null;
+        this.ownsViewer = !options.sharedViewer;
         this.ready = this._init();
-        void this.ready.then(
-            () => this.emit('ready'),
-            (error) => {
-                this.initError = error;
-                console.error('Camera initialization failed:', error);
-            }
-        );
+        this.ready.then(() => this.emit('ready'), error => {
+            this.initError = error;
+            console.error('Camera initialization failed:', error.message);
+            void this.close();
+        });
     }
 
-    async _init () {
-        const botPos = this.bot.entity.position;
-        const center = new Vec3(botPos.x, botPos.y+(this.bot.entity.eyeHeight ?? 1.62), botPos.z);
-        this.viewer.setVersion(this.nativeVision ? this.viewerVersion : this.bot.version);
-        const worldView = new WorldView(this.bot.world, this.viewDistance, center);
-        this.viewer.listen(worldView);
-        worldView.listenToBot(this.bot);
-        await worldView.init(center);
-        this.worldView = worldView;
-        await this.viewer.world.boundsReady;
+    async _init() {
+        const url = await startViewer(this.bot, 0, this.viewDistance);
+        this.browser = await chromium.launch(browserOptions());
+        this.page = await this.browser.newPage({viewport:{width:this.width, height:this.height}});
+        this.page.on('pageerror', error => console.error('Viewer:', error.message));
+        await this.page.goto(url + '/?camera');
+        await this.page.waitForFunction(() => typeof window.captureFrame === 'function');
+        this.bot.once('end', () => void this.close());
     }
 
     async capture() {
         await this.ready;
-
-        let center = new Vec3(this.bot.entity.position.x, this.bot.entity.position.y+(this.bot.entity.eyeHeight ?? 1.62), this.bot.entity.position.z);
-        if (!this.nativeVision) this.viewer.camera.position.set(center.x, center.y, center.z);
-        await this.worldView.updatePosition(center);
-        if (this.nativeVision) await this._waitForRender(20000);
-        const position = this.bot.entity.position.clone();
-        center = new Vec3(position.x, position.y + (this.bot.entity.eyeHeight ?? 1.62), position.z);
-        const yaw = this.bot.entity.yaw, pitch = this.bot.entity.pitch;
-        this.viewer.setFirstPersonCamera(position, yaw, pitch);
-        this.viewer.update();
-        if (this.nativeVision) this.viewer.camera.position.set(center.x, center.y, center.z);
-        this.renderer.render(this.viewer.scene, this.viewer.camera);
-        this.lastPose = {actualPosition:{x:position.x,y:position.y,z:position.z},
-            cameraPosition:{x:center.x,y:center.y,z:center.z},yaw,pitch,timestamp:Date.now()};
-
-        const imageStream = this.canvas.createJPEGStream({
-            bufsize: 4096,
-            quality: this.quality,
-            progressive: false
-        });
-
+        const {position, yaw, pitch, eyeHeight = 1.62} = this.bot.entity;
+        const actualPosition = {x:position.x, y:position.y, z:position.z};
+        const frame = await this.page.waitForFunction(
+            pose => window.captureFrame(pose),
+            {position:actualPosition, yaw, pitch, eyeHeight, quality:this.quality},
+            {timeout:20000, polling:100}
+        );
+        const data = await frame.jsonValue();
+        await frame.dispose();
+        const buf = Buffer.from(data.split(',')[1], 'base64');
+        this.lastPose = {actualPosition, cameraPosition:{...actualPosition, y:position.y + eyeHeight}, yaw, pitch, timestamp:Date.now()};
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         const filename = `screenshot_${timestamp}${this.nativeVision ? `_${randomUUID()}` : ""}`;
 
-        const buf = await getBufferFromStream(imageStream);
-        await this._ensureScreenshotDirectory();
+        await fs.mkdir(this.fp, {recursive:true});
         await fs.writeFile(`${this.fp}/${filename}.jpg`, buf);
         try { await cleanupScreenshots(this.fp, this.maxContextImages, filename, this.nativeVision); }
         catch (error) { console.warn('Screenshot cleanup failed:', error.message); }
@@ -133,33 +103,10 @@ export class Camera extends EventEmitter {
     }
 
     async close() {
-        if(this.closed)return;this.closed=true;
-        try { await this.ready; } catch {}
-        this.worldView?.removeListenersFromBot?.(this.bot);
-        this.viewer.resetAll();
-        await Promise.all(this.viewer.world.workers.map(worker=>worker.terminate()));
-        try { this.renderer.dispose(); }
-        catch(error) {
-            // Three r128 disposes GPU resources, then calls animation.stop().
-            // No browser animation context is created by this headless camera.
-            if(typeof window!=='undefined'||!String(error.message).includes('cancelAnimationFrame'))throw error;
-        }
-        this.canvas.getContext('webgl')?.getExtension('STACKGL_destroy_context')?.destroy();
-    }
-
-    async _ensureScreenshotDirectory() {
-        await fs.mkdir(this.fp, { recursive: true });
-    }
-
-    async _waitForRender(timeoutMs) {
-        const world = this.viewer.world;
-        if (!world.sectionsOutstanding.size) return;
-        await new Promise((resolve, reject) => {
-            const cleanup = () => { clearTimeout(timer); world.renderUpdateEmitter.removeListener('update', onUpdate); };
-            const onUpdate = () => { if (!world.sectionsOutstanding.size) { cleanup(); resolve(); } };
-            const timer = setTimeout(() => { cleanup(); reject(new Error('World rendering timed out before all chunks were ready.')); }, timeoutMs);
-            world.renderUpdateEmitter.on('update', onUpdate);
-            onUpdate();
-        });
+        if (this.closed) return;
+        this.closed = true;
+        try { await this.ready; } catch { /* Release partially initialized clients too. */ }
+        try { await this.browser?.close(); }
+        finally { if (this.ownsViewer) this.bot.viewer?.close(); }
     }
 }

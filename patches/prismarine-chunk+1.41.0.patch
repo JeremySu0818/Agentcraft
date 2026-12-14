@@ -1,0 +1,246 @@
+diff --git a/node_modules/prismarine-chunk/src/bedrock/1.18/SubChunk.js b/node_modules/prismarine-chunk/src/bedrock/1.18/SubChunk.js
+--- a/node_modules/prismarine-chunk/src/bedrock/1.18/SubChunk.js
++++ b/node_modules/prismarine-chunk/src/bedrock/1.18/SubChunk.js
+@@ -3,22 +3,31 @@
+ const PalettedStorage = require('../common/PalettedStorage')
+
+ class SubChunk118 extends SubChunk13 {
++  // Resolve a network runtime id (a state hash on hashed versions, a sequential id otherwise) to a palette entry. An
++  // unknown id - a block present in the server's version but missing from this data version (e.g. a newer release
++  // resolving its block data from an older fallback) - falls back to air, keeping its runtimeId for diagnosis, so the
++  // rest of the chunk still decodes instead of the layer going dark or the decode throwing.
++  resolveRuntimeEntry (runtimeId) {
++    const block = this.registry.blocksByRuntimeId[runtimeId]
++    if (block) return { stateId: block.stateId, ...block, count: 0 }
++    const air = this.registry.blocksByName && this.registry.blocksByName.air
++    return { stateId: air ? air.defaultState : 0, name: air ? air.name : 'air', runtimeId, count: 0 }
++  }
++
+   loadRuntimePalette (storageLayer, stream, paletteSize) {
+     this.palette[storageLayer] = []
+-
+     for (let i = 0; i < paletteSize; i++) {
+-      const runtimeId = stream.readZigZagVarInt()
+-      const block = this.registry.blocksByRuntimeId[runtimeId]
+-      this.palette[storageLayer][i] = { stateId: block.stateId, ...block, count: 0 }
++      this.palette[storageLayer][i] = this.resolveRuntimeEntry(stream.readZigZagVarInt())
+     }
+   }
+
+   loadPalettedBlocks (storageLayer, stream, bitsPerBlock, format) {
+     if ((format === StorageType.Runtime) && (bitsPerBlock === 0)) {
+-      this.palette[storageLayer] = []
++      // Single-block (zero-bit) runtime section: one runtime id for the whole section. Resolve it the same way as the
++      // multi-entry palette above - including the unknown-id air fallback - rather than indexing blockStates (which
++      // throws on an unknown hash and bypasses the fallback).
++      this.palette[storageLayer] = [this.resolveRuntimeEntry(stream.readVarInt() >> 1)]
+       this.blocks[storageLayer] = new PalettedStorage(1)
+-      const stateId = stream.readVarInt() >> 1
+-      this.addToPalette(storageLayer, stateId)
+       return
+     }
+     return super.loadPalettedBlocks(...arguments)
+diff --git a/node_modules/prismarine-chunk/src/index.js b/node_modules/prismarine-chunk/src/index.js
+--- a/node_modules/prismarine-chunk/src/index.js
++++ b/node_modules/prismarine-chunk/src/index.js
+@@ -1,31 +1,37 @@
++// Chunk implementations are loaded lazily: a process only ever needs the one matching its bot's version, but a plain
++// map of require() calls pulls in every pc and bedrock decoder at import time (hundreds of ms and megabytes of unused
++// modules). Each entry below is a thunk; loader() resolves and caches the one it needs on first use. Node's own module
++// cache makes the shared entries (several versions mapping to the same file) effectively free after the first resolve.
+ const chunkImplementations = {
+   pc: {
+-    1.8: require('./pc/1.8/chunk'),
+-    1.9: require('./pc/1.9/chunk'),
+-    '1.10': require('./pc/1.9/chunk'),
+-    1.11: require('./pc/1.9/chunk'),
+-    1.12: require('./pc/1.9/chunk'),
+-    1.13: require('./pc/1.13/chunk'),
+-    1.14: require('./pc/1.14/chunk'),
+-    1.15: require('./pc/1.15/chunk'),
+-    1.16: require('./pc/1.16/chunk'),
+-    1.17: require('./pc/1.17/chunk'),
+-    1.18: require('./pc/1.18/chunk'),
+-    1.19: require('./pc/1.18/chunk'),
+-    '1.20': require('./pc/1.18/chunk'),
+-    1.21: require('./pc/1.18/chunk'),
+-    26.1: require('./pc/1.18/chunk')
++    1.8: () => require('./pc/1.8/chunk'),
++    1.9: () => require('./pc/1.9/chunk'),
++    '1.10': () => require('./pc/1.9/chunk'),
++    1.11: () => require('./pc/1.9/chunk'),
++    1.12: () => require('./pc/1.9/chunk'),
++    1.13: () => require('./pc/1.13/chunk'),
++    1.14: () => require('./pc/1.14/chunk'),
++    1.15: () => require('./pc/1.15/chunk'),
++    1.16: () => require('./pc/1.16/chunk'),
++    1.17: () => require('./pc/1.17/chunk'),
++    1.18: () => require('./pc/1.18/chunk'),
++    1.19: () => require('./pc/1.18/chunk'),
++    '1.20': () => require('./pc/1.18/chunk'),
++    1.21: () => require('./pc/1.18/chunk'),
++    26.1: () => require('./pc/1.18/chunk'),
++    26.2: () => require('./pc/1.18/chunk'),
++    26.3: () => require('./pc/1.18/chunk')
+   },
+   bedrock: {
+-    0.14: require('./bedrock/0.14/chunk'),
+-    '1.0': require('./bedrock/1.0/chunk'),
+-    1.3: require('./bedrock/1.3/chunk'),
+-    1.16: require('./bedrock/1.3/chunk'),
+-    1.17: require('./bedrock/1.3/chunk'),
+-    1.18: require('./bedrock/1.18/chunk'),
+-    1.19: require('./bedrock/1.18/chunk'),
+-    '1.20': require('./bedrock/1.18/chunk'),
+-    1.21: require('./bedrock/1.18/chunk')
++    0.14: () => require('./bedrock/0.14/chunk'),
++    '1.0': () => require('./bedrock/1.0/chunk'),
++    1.3: () => require('./bedrock/1.3/chunk'),
++    1.16: () => require('./bedrock/1.3/chunk'),
++    1.17: () => require('./bedrock/1.3/chunk'),
++    1.18: () => require('./bedrock/1.18/chunk'),
++    1.19: () => require('./bedrock/1.18/chunk'),
++    '1.20': () => require('./bedrock/1.18/chunk'),
++    1.21: () => require('./bedrock/1.18/chunk')
+   }
+ }
+
+@@ -35,19 +41,28 @@
+ module.exports.BlobEntry = blobCache.BlobEntry
+ module.exports.BlobType = blobCache.BlobType
+
++// Each implementation is required at most once and then reused, so repeated loader() calls (e.g. a proxy serving
++// several bots) stay a plain map lookup rather than re-entering require().
++const resolved = {}
++function resolveImplementation (type, majorVersion) {
++  const key = type + ' ' + majorVersion
++  if (resolved[key]) return resolved[key]
++  const impls = chunkImplementations[type]
++  const thunk = impls && impls[majorVersion]
++  if (!thunk) throw new Error(`[Prismarine-chunk] No chunk implementation for ${type} ${majorVersion} found`)
++  resolved[key] = thunk()
++  return resolved[key]
++}
++
+ function loader (registryOrVersion) {
+   const registry = typeof registryOrVersion === 'string' ? require('prismarine-registry')(registryOrVersion) : registryOrVersion
+   const version = registry.version
+   if (!version) throw new Error('Specified version does not exist')
++  const Implementation = resolveImplementation(version.type, version.majorVersion)
+   try {
+-    return chunkImplementations[version.type][version.majorVersion](registry)
++    return Implementation(registry)
+   } catch (e) {
+-    if (e instanceof TypeError) {
+-      console.error(e)
+-      throw new Error(`[Prismarine-chunk] No chunk implementation for ${version?.type} ${version?.majorVersion} found`)
+-    } else {
+-      console.log(`Error while loading ${version.type} - ${version.majorVersion}`)
+-      throw e
+-    }
++    console.log(`Error while loading ${version.type} - ${version.majorVersion}`)
++    throw e
+   }
+ }
+diff --git a/node_modules/prismarine-chunk/src/pc/1.18/ChunkColumn.js b/node_modules/prismarine-chunk/src/pc/1.18/ChunkColumn.js
+--- a/node_modules/prismarine-chunk/src/pc/1.18/ChunkColumn.js
++++ b/node_modules/prismarine-chunk/src/pc/1.18/ChunkColumn.js
+@@ -13,6 +13,16 @@
+   // 1.21.5+ writes no size prefix before chunk containers, it's computed dynamically to save 1 byte
+   const noSizePrefix = mcData.version['>=']('1.21.5')
+   const hasFluidCount = mcData.version['>=']('26.1')
++  // 26.3+ (protocol 777): the light-mask BIT_SET codec switched from a
++  // varint-count-of-longs encoding to a varint-count-of-raw-bytes encoding.
++  // Found live-testing against a 26.3 Realm: loadParsedLight threw
++  // "The first argument must be of type string or an instance of Buffer...
++  // Received undefined" because the sky/block light mask arrays minecraft-data
++  // decoded (now byte arrays, per the corresponding pc-26.3-support
++  // minecraft-data schema fix) were being fed through fromLongArray, which
++  // interpreted them as ~8x fewer/wrong bits than the real mask - confirmed
++  // by decompiling ByteBufCodecs.BIT_SET from the official 26.3 server jar.
++  const lightMasksAreByteArrays = mcData.version['>=']('26.3')
+   const ChunkSection = require('../common/PaletteChunkSection')(Block)
+   return class ChunkColumn extends CommonChunkColumn {
+     static get section () { return ChunkSection }
+@@ -261,8 +271,8 @@
+     loadParsedLight (skyLight, blockLight, skyLightMask, blockLightMask, emptySkyLightMask, emptyBlockLightMask) {
+       function readSection (sections, data, lightMask, pLightMask, emptyMask, pEmptyMask) {
+         let currentSectionIndex = 0
+-        const incomingLightMask = BitArray.fromLongArray(pLightMask, 1)
+-        const incomingEmptyMask = BitArray.fromLongArray(pEmptyMask, 1)
++        const incomingLightMask = lightMasksAreByteArrays ? BitArray.fromByteArray(pLightMask, 1) : BitArray.fromLongArray(pLightMask, 1)
++        const incomingEmptyMask = lightMasksAreByteArrays ? BitArray.fromByteArray(pEmptyMask, 1) : BitArray.fromLongArray(pEmptyMask, 1)
+
+         for (let y = 0; y < sections.length; y++) {
+           const isEmpty = incomingEmptyMask.get(y)
+@@ -360,10 +370,10 @@
+       return {
+         skyLight,
+         blockLight,
+-        skyLightMask: this.skyLightMask.toLongArray(),
+-        blockLightMask: this.blockLightMask.toLongArray(),
+-        emptySkyLightMask: this.emptySkyLightMask.toLongArray(),
+-        emptyBlockLightMask: this.emptyBlockLightMask.toLongArray()
++        skyLightMask: lightMasksAreByteArrays ? this.skyLightMask.toByteArray() : this.skyLightMask.toLongArray(),
++        blockLightMask: lightMasksAreByteArrays ? this.blockLightMask.toByteArray() : this.blockLightMask.toLongArray(),
++        emptySkyLightMask: lightMasksAreByteArrays ? this.emptySkyLightMask.toByteArray() : this.emptySkyLightMask.toLongArray(),
++        emptyBlockLightMask: lightMasksAreByteArrays ? this.emptyBlockLightMask.toByteArray() : this.emptyBlockLightMask.toLongArray()
+       }
+     }
+   }
+diff --git a/node_modules/prismarine-chunk/src/pc/common/BitArrayNoSpan.js b/node_modules/prismarine-chunk/src/pc/common/BitArrayNoSpan.js
+--- a/node_modules/prismarine-chunk/src/pc/common/BitArrayNoSpan.js
++++ b/node_modules/prismarine-chunk/src/pc/common/BitArrayNoSpan.js
+@@ -62,6 +62,22 @@
+     return array
+   }
+
++  // 26.3+ (protocol 777) light-mask wire format - see fromByteArray. Trims
++  // trailing all-zero bytes to match java.util.BitSet.toByteArray()/
++  // FriendlyByteBuf.writeByteArray semantics (the real server does the same).
++  toByteArray () {
++    const bytes = []
++    for (let i = 0; i < this.capacity; i++) {
++      const byteIndex = i >> 3
++      const bitIndex = i & 7
++      if (!bytes[byteIndex]) bytes[byteIndex] = 0
++      if (this.get(i)) bytes[byteIndex] |= (1 << bitIndex)
++    }
++    let end = bytes.length
++    while (end > 0 && !bytes[end - 1]) end--
++    return bytes.slice(0, end)
++  }
++
+   static fromLongArray (array, bitsPerValue) {
+     const bitArray = new BitArray({
+       capacity: Math.floor(64 / bitsPerValue) * array.length,
+@@ -71,6 +87,29 @@
+       const j = i * 2
+       bitArray.data[j + 1] = array[i][0]
+       bitArray.data[j] = array[i][1]
++    }
++    return bitArray
++  }
++
++  // 26.3+ (protocol 777): Mojang's light-mask BIT_SET codec switched from
++  // FriendlyByteBuf.writeLongArray (varint count of longs, java.util.BitSet
++  // valueOf(long[])) to FriendlyByteBuf.writeByteArray (varint count of raw
++  // bytes, java.util.BitSet.valueOf(byte[])) - confirmed by decompiling
++  // ByteBufCodecs.BIT_SET from the official 26.3 server jar. Java's
++  // BitSet.valueOf(byte[]) is little-endian within each byte: bit i comes
++  // from bit (i % 8) of bytes[i / 8].
++  static fromByteArray (bytes, bitsPerValue) {
++    const bitArray = new BitArray({
++      capacity: Math.floor(8 / bitsPerValue) * bytes.length,
++      bitsPerValue
++    })
++    for (let i = 0; i < bytes.length; i++) {
++      const byte = bytes[i]
++      for (let b = 0; b < 8; b++) {
++        if ((byte >> b) & 1) {
++          bitArray.set(i * 8 + b, 1)
++        }
++      }
+     }
+     return bitArray
+   }

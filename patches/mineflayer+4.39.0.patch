@@ -1,28 +1,164 @@
-diff --git a/node_modules/mineflayer/lib/plugins/inventory.js b/node_modules/mineflayer/lib/plugins/inventory.js
---- a/node_modules/mineflayer/lib/plugins/inventory.js
-+++ b/node_modules/mineflayer/lib/plugins/inventory.js
-@@ -478,6 +478,14 @@
-     // crafting area, including picking up the result (which consumes the
-     // ingredients). Waiting for that resync on result clicks too keeps
-     // follow-up clicks and close_window from racing ahead of the craft.
-+    if (bot.supportFeature('stateIdUsed') &&
-+      ((window.type === 'minecraft:inventory' && slot >= 0 && slot <= 4) ||
-+       (window.type === 'minecraft:crafting' && slot >= 0 && slot <= 9))) {
-+      // Modern servers need not change the result slot for every click.
-+      // Confirm the click with a full authoritative window snapshot instead.
-+      await syncWindow(window)
-+      return
+diff --git a/node_modules/mineflayer/lib/loader.js b/node_modules/mineflayer/lib/loader.js
+--- a/node_modules/mineflayer/lib/loader.js
++++ b/node_modules/mineflayer/lib/loader.js
+@@ -2,6 +2,7 @@
+ const { EventEmitter } = require('events')
+ const pluginLoader = require('./plugin_loader')
+ const plugins = {
++  abilities: require('./plugins/abilities'),
+   bed: require('./plugins/bed'),
+   title: require('./plugins/title'),
+   block_actions: require('./plugins/block_actions'),
+@@ -42,7 +43,8 @@
+   anvil: require('./plugins/anvil'),
+   place_entity: require('./plugins/place_entity'),
+   generic_place: require('./plugins/generic_place'),
+-  particle: require('./plugins/particle')
++  particle: require('./plugins/particle'),
++  sequence: require('./plugins/sequence')
+ }
+
+ const minecraftData = require('minecraft-data')
+diff --git a/node_modules/mineflayer/lib/particle.js b/node_modules/mineflayer/lib/particle.js
+--- a/node_modules/mineflayer/lib/particle.js
++++ b/node_modules/mineflayer/lib/particle.js
+@@ -17,12 +17,14 @@
+     static fromNetwork (packet) {
+       if (registry.supportFeature('updatedParticlesPacket')) {
+         // TODO: We add extra data that's inside packet.particle.data that varies by the particle's .type
++        // 26.3+ splits the single velocityOffset into xMaxSpeed/yMaxSpeed/zMaxSpeed (the /particle command still
++        // takes one speed, so the three are equal in practice)
+         return new Particle(
+           packet.particle.type,
+           new Vec3(packet.x, packet.y, packet.z),
+           new Vec3(packet.offsetX, packet.offsetY, packet.offsetZ),
+           packet.amount,
+-          packet.velocityOffset,
++          packet.velocityOffset ?? packet.xMaxSpeed,
+           packet.longDistance
+         )
+       } else {
+diff --git a/node_modules/mineflayer/lib/playerActionIds.js b/node_modules/mineflayer/lib/playerActionIds.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/mineflayer/lib/playerActionIds.js
+@@ -0,0 +1,13 @@
++// ids of ServerboundPlayerActionPacket's action enum (`block_dig` status). 26.3 inserted
++// CHANGE_DESTROY_DIRECTION at id 1, shifting every later action up by one.
++module.exports = { getPlayerActionIds }
++
++function getPlayerActionIds (bot) {
++  const shifted = bot.supportFeature('playerActionHasChangeDestroyDirection')
++  return {
++    start: 0,
++    abort: shifted ? 2 : 1,
++    finish: shifted ? 3 : 2,
++    releaseUseItem: shifted ? 6 : 5
++  }
++}
+diff --git a/node_modules/mineflayer/lib/plugins/abilities.js b/node_modules/mineflayer/lib/plugins/abilities.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/mineflayer/lib/plugins/abilities.js
+@@ -0,0 +1,36 @@
++module.exports = inject
++
++// ClientboundPlayerAbilitiesPacket's flag bits.
++const FLAG_INVULNERABLE = 1
++const FLAG_FLYING = 2
++const FLAG_MAY_FLY = 4
++const FLAG_INSTANT_BUILD = 8
++
++function inject (bot) {
++  // Abilities' defaults, until the server says otherwise.
++  bot.abilities = {
++    invulnerable: false,
++    flying: false,
++    mayFly: false,
++    instantBuild: false,
++    flyingSpeed: 0.05,
++    walkingSpeed: 0.1
++  }
++
++  bot._client.on('abilities', (packet) => {
++    bot.abilities = {
++      invulnerable: (packet.flags & FLAG_INVULNERABLE) !== 0,
++      flying: (packet.flags & FLAG_FLYING) !== 0,
++      mayFly: (packet.flags & FLAG_MAY_FLY) !== 0,
++      instantBuild: (packet.flags & FLAG_INSTANT_BUILD) !== 0,
++      flyingSpeed: packet.flyingSpeed,
++      walkingSpeed: packet.walkingSpeed
 +    }
-     if (window.type === 'minecraft:inventory') {
-       if (slot >= 0 && slot <= 4) {
-         await once(bot.inventory, 'updateSlot:0')
++    // prismarine-physics reads the flight state off the entity.
++    if (bot.entity) {
++      bot.entity.flying = bot.abilities.flying
++      bot.entity.flyingSpeed = bot.abilities.flyingSpeed
++    }
++    bot.emit('abilities', bot.abilities)
++  })
++}
+diff --git a/node_modules/mineflayer/lib/plugins/bed.js b/node_modules/mineflayer/lib/plugins/bed.js
+--- a/node_modules/mineflayer/lib/plugins/bed.js
++++ b/node_modules/mineflayer/lib/plugins/bed.js
+@@ -70,7 +70,7 @@
+     } else {
+       bot._client.write('entity_action', {
+         entityId: bot.entity.id,
+-        actionId: 2,
++        actionId: 'stop_sleeping',
+         jumpBoost: 0
+       })
+     }
+diff --git a/node_modules/mineflayer/lib/plugins/block_actions.js b/node_modules/mineflayer/lib/plugins/block_actions.js
+--- a/node_modules/mineflayer/lib/plugins/block_actions.js
++++ b/node_modules/mineflayer/lib/plugins/block_actions.js
+@@ -21,6 +21,13 @@
+
+   // Stores how many players have currently open a container at a certain position
+   const openCountByPos = {}
++
++  // The server drops the closing block event of a container that is no
++  // longer there, so a replaced container must not keep its open count.
++  bot.on('blockUpdate', (oldBlock, newBlock) => {
++    if (!newBlock || oldBlock?.name === newBlock.name) return
++    delete openCountByPos[newBlock.position]
++  })
+
+   function parseChestMetadata (chestBlock) {
+     const chestTypes = ['single', 'right', 'left']
+diff --git a/node_modules/mineflayer/lib/plugins/chat.js b/node_modules/mineflayer/lib/plugins/chat.js
+--- a/node_modules/mineflayer/lib/plugins/chat.js
++++ b/node_modules/mineflayer/lib/plugins/chat.js
+@@ -7,6 +7,8 @@
+
+ function inject (bot, options) {
+   const CHAT_LENGTH_LIMIT = options.chatLengthLimit ?? (bot.supportFeature('lessCharsInChat') ? 100 : 256)
++  let endReason
++  bot._client.once('end', (reason) => { endReason = reason })
+   const defaultChatPatterns = options.defaultChatPatterns ?? true
+
+   const ChatMessage = require('prismarine-chat')(bot.registry)
+@@ -166,6 +168,13 @@
+     if (typeof message !== 'string') {
+       throw new Error('Chat message type must be a string or number: ' + typeof message)
+     }
++    // minecraft-protocol only attaches client.chat once the login packet puts it in the play state.
++    if (typeof bot._client.chat !== 'function') {
++      if (endReason !== undefined) {
++        throw new Error(`bot.chat() called after the client disconnected before entering the play state (${endReason})`)
++      }
++      throw new Error('bot.chat() called before the client entered the play state; wait for the "login" or "spawn" event')
++    }
+
+     if (!header && message.startsWith('/')) {
+       // Do not try and split a command without a header
 diff --git a/node_modules/mineflayer/lib/plugins/craft.js b/node_modules/mineflayer/lib/plugins/craft.js
 --- a/node_modules/mineflayer/lib/plugins/craft.js
 +++ b/node_modules/mineflayer/lib/plugins/craft.js
 @@ -20,10 +20,11 @@
          await craftOnce(recipe, craftingTable)
        }
- 
+
 +      await bot._syncWindow(windowCraftingTable || bot.inventory)
 +
        if (windowCraftingTable) {
@@ -40,25 +176,112 @@ diff --git a/node_modules/mineflayer/lib/plugins/craft.js b/node_modules/minefla
 +      throw err
      }
    }
- 
-diff --git a/node_modules/mineflayer/lib/plugins/fishing.js b/node_modules/mineflayer/lib/plugins/fishing.js
---- a/node_modules/mineflayer/lib/plugins/fishing.js
-+++ b/node_modules/mineflayer/lib/plugins/fishing.js
-@@ -58,4 +58,10 @@
-   }
- 
-   bot.fish = fish
-+  bot.stopFishing = () => {
-+    if (fishingTask.done) return
-+    bot.activateItem()
-+    fishingTask.cancel(new Error('Fishing cancelled'))
-+    lastBobber = null
+
+diff --git a/node_modules/mineflayer/lib/plugins/creative.js b/node_modules/mineflayer/lib/plugins/creative.js
+--- a/node_modules/mineflayer/lib/plugins/creative.js
++++ b/node_modules/mineflayer/lib/plugins/creative.js
+@@ -20,6 +20,36 @@
+
+   const creativeSlotsUpdates = []
+
++  // The server answers client_command stats requests in the order it received
++  // them, so each statistics packet belongs to the oldest pending request.
++  // Anything written before that request has been processed by then.
++  const pendingStatsRequests = []
++
++  bot._client.on('statistics', () => {
++    const oldest = pendingStatsRequests.shift()
++    if (oldest) oldest.answered()
++  })
++
++  function confirmServerProcessed (timeoutMs) {
++    return new Promise((resolve) => {
++      const request = {
++        answered () {
++          clearTimeout(timer)
++          resolve()
++        }
++      }
++      // Timing out resolves as success: a server that never answers stats
++      // degrades to the previous fixed-wait behavior, never a hang.
++      const timer = setTimeout(() => {
++        const i = pendingStatsRequests.indexOf(request)
++        if (i !== -1) pendingStatsRequests.splice(i, 1)
++        resolve()
++      }, timeoutMs)
++      pendingStatsRequests.push(request)
++      bot._client.write('client_command', bot.supportFeature('respawnIsPayload') ? { payload: 1 } : { actionId: 'request_stats' })
++    })
 +  }
- }
++
+   // WARN: This method should not be called twice on the same slot before first promise succeeds
+   async function setInventorySlot (slot, item, waitTimeout = 400) {
+     assert(slot >= 0 && slot <= 44)
+@@ -38,7 +68,9 @@
+       // No ack
+       bot._setSlot(slot, item)
+       if (waitTimeout === 0) return // no wait
+-      // allow some time to see if server rejects
++      // A rejection is a set_slot correction the server sends while
++      // processing our packet on its main thread, so a stats round trip on
++      // the same ordered connection is proof the rejection window has passed.
+       return new Promise((resolve, reject) => {
+         function updateSlot (oldItem, newItem) {
+           if (newItem.itemId !== item.itemId) {
+@@ -47,11 +79,11 @@
+           }
+         }
+         bot.inventory.once(`updateSlot:${slot}`, updateSlot)
+-        setTimeout(() => {
++        confirmServerProcessed(waitTimeout).then(() => {
+           bot.inventory.off(`updateSlot:${slot}`, updateSlot)
+           creativeSlotsUpdates[slot] = false
+           resolve()
+-        }, waitTimeout)
++        })
+       })
+     }
+
 diff --git a/node_modules/mineflayer/lib/plugins/digging.js b/node_modules/mineflayer/lib/plugins/digging.js
 --- a/node_modules/mineflayer/lib/plugins/digging.js
 +++ b/node_modules/mineflayer/lib/plugins/digging.js
-@@ -154,6 +154,6 @@
+@@ -2,10 +2,12 @@
+ const { createDoneTask, createTask } = require('../promise_utils')
+ const BlockFaces = require('prismarine-world').iterators.BlockFace
+ const { Vec3 } = require('vec3')
++const { getPlayerActionIds } = require('../playerActionIds')
+
+ module.exports = inject
+
+ function inject (bot) {
++  const digStatus = getPlayerActionIds(bot)
+   let swingInterval = null
+   let waitTimeout = null
+
+@@ -128,9 +130,10 @@
+
+     diggingTask = createTask()
+     bot._client.write('block_dig', {
+-      status: 0, // start digging
++      status: digStatus.start,
+       location: block.position,
+-      face: bot.targetDigFace // default face is 1 (top)
++      face: bot.targetDigFace, // default face is 1 (top)
++      sequence: bot._nextSequence()
+     })
+     waitTimeout = setTimeout(finishDigging, waitTime)
+     bot.targetDigBlock = block
+@@ -147,15 +150,16 @@
+       waitTimeout = null
+       if (bot.targetDigBlock) {
+         bot._client.write('block_dig', {
+-          status: 2, // finish digging
++          status: digStatus.finish,
+           location: bot.targetDigBlock.position,
+-          face: bot.targetDigFace // always the same as the start face
++          face: bot.targetDigFace, // always the same as the start face
++          sequence: bot._nextSequence()
+         })
        }
 -      bot.targetDigBlock = null
 -      bot.targetDigFace = null
@@ -69,3 +292,991 @@ diff --git a/node_modules/mineflayer/lib/plugins/digging.js b/node_modules/minef
 +      // the server refuses the operation instead of leaving an unresolved promise.
 +      waitTimeout = setTimeout(() => bot.stopDigging(), 5000)
      }
+
+     const eventName = `blockUpdate:${block.position}`
+@@ -176,9 +180,10 @@
+       swingInterval = null
+       waitTimeout = null
+       bot._client.write('block_dig', {
+-        status: 1, // cancel digging
++        status: digStatus.abort,
+         location: bot.targetDigBlock.position,
+-        face: cancellationDiggingFace
++        face: cancellationDiggingFace,
++        sequence: 0
+       })
+       const block = bot.targetDigBlock
+       bot.targetDigBlock = null
+diff --git a/node_modules/mineflayer/lib/plugins/entities.js b/node_modules/mineflayer/lib/plugins/entities.js
+--- a/node_modules/mineflayer/lib/plugins/entities.js
++++ b/node_modules/mineflayer/lib/plugins/entities.js
+@@ -32,6 +32,7 @@
+
+ function inject (bot) {
+   const { mobs } = bot.registry
++  const sleepingEntities = new WeakSet() // entities whose last known pose is SLEEPING (see entity_metadata)
+   const Entity = require('prismarine-entity')(bot.version)
+   const Item = require('prismarine-item')(bot.version)
+   const ChatMessage = require('prismarine-chat')(bot.registry)
+@@ -110,6 +111,9 @@
+     bot.entity.height = PLAYER_HEIGHT
+     bot.entity.width = PLAYER_WIDTH
+     bot.entity.eyeHeight = PLAYER_EYEHEIGHT
++    // A player that has just been added to the world is airborne until a tick of physics
++    // says otherwise (Entity.onGround starts false); prismarine-entity defaults it to true.
++    bot.entity.onGround = false
+   })
+
+   bot._client.on('entity_equipment', (packet) => {
+@@ -302,14 +306,34 @@
+     })
+   })
+
++  // 26.3+ replaced the flat dX/dY/dZ fields on rel_entity_move / entity_move_look with a
++  // `move: { onGround, steps }` field (see the `entityDelta` protodef type in
++  // node-minecraft-protocol): normally a single { dX, dY, dZ, ticks: 0 } step (the old flat
++  // format), but when the server batched several ticks' worth of movement into one packet it's
++  // several chained steps, each relative to the position produced by the previous one. Applying
++  // them in order (rather than only the first/last) is required to end up at the right final
++  // position -- dropping steps causes entities to visibly drift/jump the more ticks get batched.
++  // Pre-26.3 protocol versions never have `packet.move`; they still carry the flat dX/dY/dZ
++  // fields directly, so normalize both shapes down to a single steps array here.
++  function entityDeltaSteps (packet) {
++    if (packet.move) return packet.move.steps
++    return [{ dX: packet.dX, dY: packet.dY, dZ: packet.dZ }]
++  }
++
++  function applyEntityDeltaSteps (entity, steps) {
++    let scale = null
++    if (bot.supportFeature('fixedPointDelta')) scale = 32
++    else if (bot.supportFeature('fixedPointDelta128')) scale = 128 * 32
++    if (scale === null) return
++    for (const step of steps) {
++      entity.position.translate(step.dX / scale, step.dY / scale, step.dZ / scale)
++    }
++  }
++
+   bot._client.on('rel_entity_move', (packet) => {
+     // entity relative move
+     const entity = fetchEntity(packet.entityId)
+-    if (bot.supportFeature('fixedPointDelta')) {
+-      entity.position.translate(packet.dX / 32, packet.dY / 32, packet.dZ / 32)
+-    } else if (bot.supportFeature('fixedPointDelta128')) {
+-      entity.position.translate(packet.dX / (128 * 32), packet.dY / (128 * 32), packet.dZ / (128 * 32))
+-    }
++    applyEntityDeltaSteps(entity, entityDeltaSteps(packet))
+     bot.emit('entityMoved', entity)
+   })
+
+@@ -324,17 +348,13 @@
+   bot._client.on('entity_move_look', (packet) => {
+     // entity look and relative move
+     const entity = fetchEntity(packet.entityId)
+-    if (bot.supportFeature('fixedPointDelta')) {
+-      entity.position.translate(packet.dX / 32, packet.dY / 32, packet.dZ / 32)
+-    } else if (bot.supportFeature('fixedPointDelta128')) {
+-      entity.position.translate(packet.dX / (128 * 32), packet.dY / (128 * 32), packet.dZ / (128 * 32))
+-    }
++    applyEntityDeltaSteps(entity, entityDeltaSteps(packet))
+     entity.yaw = conv.fromNotchianYawByte(packet.yaw)
+     entity.pitch = conv.fromNotchianPitchByte(packet.pitch)
+     bot.emit('entityMoved', entity)
+   })
+
+-  bot._client.on('entity_teleport', (packet) => {
++  function handleEntityTeleportLegacy (packet) {
+     // entity teleport
+     const entity = fetchEntity(packet.entityId)
+     if (bot.supportFeature('fixedPointPosition')) {
+@@ -346,13 +366,68 @@
+     entity.yaw = conv.fromNotchianYawByte(packet.yaw)
+     entity.pitch = conv.fromNotchianPitchByte(packet.pitch)
+     bot.emit('entityMoved', entity)
+-  })
++  }
++
++  // 1.21.2+: same layout as the player position packet, each part absolute or relative per flag
++  function handleEntityTeleportRelative (packet) {
++    const entity = fetchEntity(packet.entityId)
++    const { position: pos, velocity: vel } = entity
++    const oldYaw = conv.toNotchianYaw(entity.yaw)
++    const oldPitch = conv.toNotchianPitch(entity.pitch)
++    const newYaw = (packet.flags.yaw ? oldYaw : 0) + packet.yaw
++    const newPitch = (packet.flags.pitch ? oldPitch : 0) + packet.pitch
++    pos.set(
++      packet.flags.x ? pos.x + packet.x : packet.x,
++      packet.flags.y ? pos.y + packet.y : packet.y,
++      packet.flags.z ? pos.z + packet.z : packet.z
++    )
++    // A dx/dy/dz flag adds the current velocity to the packet's; yawDelta first turns the
++    // current velocity by the rotation change.
++    const v = packet.flags.yawDelta
++      ? rotateVelocity(vel, (oldPitch - newPitch) * Math.PI / 180, (oldYaw - newYaw) * Math.PI / 180)
++      : vel.clone()
++    vel.set(
++      (packet.flags.dx ? v.x : 0) + packet.dx,
++      (packet.flags.dy ? v.y : 0) + packet.dy,
++      (packet.flags.dz ? v.z : 0) + packet.dz
++    )
++    entity.yaw = conv.fromNotchianYaw(newYaw)
++    entity.pitch = conv.fromNotchianPitch(newPitch)
++    bot.emit('entityMoved', entity)
++  }
++
++  // Vanilla Vec3.xRot then Vec3.yRot, angles in radians.
++  function rotateVelocity (v, pitchDelta, yawDelta) {
++    const cp = Math.cos(pitchDelta)
++    const sp = Math.sin(pitchDelta)
++    const y = v.y * cp + v.z * sp
++    const z = v.z * cp - v.y * sp
++    const cy = Math.cos(yawDelta)
++    const sy = Math.sin(yawDelta)
++    return new Vec3(v.x * cy + z * sy, y, z * cy - v.x * sy)
++  }
++
++  bot._client.on('entity_teleport', bot.supportFeature('entityTeleportHasRelativeFlags') ? handleEntityTeleportRelative : handleEntityTeleportLegacy)
+
+   // 1.21.3 - merges the packets above
+   bot._client.on('sync_entity_position', (packet) => {
+     const entity = fetchEntity(packet.entityId)
+-    entity.position.set(packet.x, packet.y, packet.z)
+-    entity.velocity.set(packet.dx, packet.dy, packet.dz)
++    if (packet.positionType === 'stepped') {
++      // 26.3+: `position` is a PositionPath -- a list of absolute {x,y,z} steps (plus a
++      // tickOffset used for client-side interpolation timing) instead of one flat position.
++      // Apply every step in order so the entity ends up at the true final position rather
++      // than snapping straight from wherever it last was to only the last step.
++      for (const step of packet.steps) {
++        entity.position.set(step.x, step.y, step.z)
++      }
++    } else if (packet.positionType === 'linear') {
++      // 26.3+: Linear PositionPath -- a single absolute position, no velocity field anymore.
++      entity.position.set(packet.x, packet.y, packet.z)
++    } else {
++      // Pre-26.3: flat x/y/z plus a dx/dy/dz velocity.
++      entity.position.set(packet.x, packet.y, packet.z)
++      entity.velocity.set(packet.dx, packet.dy, packet.dz)
++    }
+     entity.yaw = conv.fromNotchianYaw(packet.yaw)
+     entity.pitch = conv.fromNotchianPitch(packet.pitch)
+     bot.emit('entityMoved', entity)
+@@ -374,6 +449,7 @@
+       [entity.equipment[0], entity.equipment[1]] = [entity.equipment[1], entity.equipment[0]]
+       entity.heldItem = entity.equipment[0] // Update held item like prismarine-entity does upon equipment updates
+     }
++    if (eventName === 'entityWake') sleepingEntities.delete(entity)
+
+     if (eventName) bot.emit(eventName, entity)
+   })
+@@ -464,7 +540,13 @@
+         bot.emit('itemDrop', entity)
+       }
+       if (metas.sleeping_pos || metas.pose === 2) {
++        sleepingEntities.add(entity)
+         bot.emit('entitySleep', entity)
++      } else if (metas.pose !== undefined && sleepingEntities.has(entity)) {
++        // 26.3 no longer sends entity_status 2 (wake) for a player leaving a bed; the pose going back
++        // from SLEEPING is the only signal. Older servers still send the status, handled below.
++        sleepingEntities.delete(entity)
++        bot.emit('entityWake', entity)
+       }
+
+       if (hasFireworkSupport && fireworkEntityName === entity.name && metas.attached_to_target !== undefined) {
+@@ -495,7 +577,7 @@
+       }
+
+       // Breathing (formerly in breath.js)
+-      if (metas.air_supply != null) {
++      if (metas.air_supply != null && entity.id === bot.entity?.id) {
+         bot.oxygenLevel = Math.round(metas.air_supply / 15)
+         bot.emit('breath')
+       }
+@@ -829,6 +911,12 @@
+   bot.moveVehicle = moveVehicle
+
+   function swingArm (arm = 'right', showHand = true) {
++    if (bot.supportFeature('swingUsesPunchPacket')) {
++      // 26.3+: serverbound swing was replaced by the empty punch packet; the server picks the hand
++      // and animates it for other players with the clientbound swing_animation packet.
++      bot._client.write('punch', {})
++      return
++    }
+     const hand = arm === 'right' ? 0 : 1
+     const packet = {}
+     if (showHand) packet.hand = hand
+diff --git a/node_modules/mineflayer/lib/plugins/fishing.js b/node_modules/mineflayer/lib/plugins/fishing.js
+--- a/node_modules/mineflayer/lib/plugins/fishing.js
++++ b/node_modules/mineflayer/lib/plugins/fishing.js
+@@ -58,4 +58,10 @@
+   }
+
+   bot.fish = fish
++  bot.stopFishing = () => {
++    if (fishingTask.done) return
++    bot.activateItem()
++    fishingTask.cancel(new Error('Fishing cancelled'))
++    lastBobber = null
++  }
+ }
+diff --git a/node_modules/mineflayer/lib/plugins/game.js b/node_modules/mineflayer/lib/plugins/game.js
+--- a/node_modules/mineflayer/lib/plugins/game.js
++++ b/node_modules/mineflayer/lib/plugins/game.js
+@@ -123,7 +123,7 @@
+
+   bot._client.on('game_state_change', (packet) => {
+     if ((packet.reason === 4 || packet.reason === 'win_game') && packet.gameMode === 1) {
+-      bot._client.write('client_command', { action: 0 })
++      bot._client.write('client_command', { actionId: 'perform_respawn' })
+     }
+     if ((packet.reason === 3) || (packet.reason === 'change_game_mode')) {
+       bot.game.gameMode = parseGameMode(packet.gameMode)
+@@ -139,10 +139,14 @@
+     bot.game.serverBrand = serverBrand
+   })
+
+-  // mimic the vanilla 1.17 client to prevent anticheat kicks
++  // Each ping is answered exactly once. In the play state the vanilla client answers from the
++  // client thread, which handles every packet in arrival order at the start of the next tick
++  // (before that tick's movement packet), so the pong joins the physics plugin's reply queue and
++  // keeps its place relative to the teleports around it. Outside the play state, or without the
++  // physics plugin, the pong is written immediately.
+   bot._client.on('ping', (data) => {
+-    bot._client.write('pong', {
+-      id: data.id
+-    })
++    const pong = () => bot._client.write('pong', { id: data.id })
++    if (bot._client.state === 'play' && bot._replyOnNextTick) bot._replyOnNextTick(pong)
++    else pong()
+   })
+ }
+diff --git a/node_modules/mineflayer/lib/plugins/generic_place.js b/node_modules/mineflayer/lib/plugins/generic_place.js
+--- a/node_modules/mineflayer/lib/plugins/generic_place.js
++++ b/node_modules/mineflayer/lib/plugins/generic_place.js
+@@ -39,10 +39,6 @@
+     // TODO: tell the server that we are sneaking while doing this
+     const pos = referenceBlock.position
+
+-    if (options.swingArm) {
+-      bot.swingArm(options.swingArm, options.showHand)
+-    }
+-
+     if (bot.supportFeature('blockPlaceHasHeldItem')) {
+       const packet = {
+         location: pos,
+@@ -80,9 +76,14 @@
+         cursorY: dy,
+         cursorZ: dz,
+         insideBlock: false,
+-        sequence: 0, // 1.19.0
++        sequence: bot._nextSequence(), // 1.19.0
+         worldBorderHit: false // 1.21.3
+       })
++    }
++
++    // The swing must follow use_item_on
++    if (options.swingArm) {
++      bot.swingArm(options.swingArm, options.showHand)
+     }
+
+     return pos
+diff --git a/node_modules/mineflayer/lib/plugins/health.js b/node_modules/mineflayer/lib/plugins/health.js
+--- a/node_modules/mineflayer/lib/plugins/health.js
++++ b/node_modules/mineflayer/lib/plugins/health.js
+@@ -41,7 +41,7 @@
+
+   const respawn = () => {
+     if (bot.isAlive) return
+-    bot._client.write('client_command', bot.supportFeature('respawnIsPayload') ? { payload: 0 } : { actionId: 0 })
++    bot._client.write('client_command', bot.supportFeature('respawnIsPayload') ? { payload: 0 } : { actionId: 'perform_respawn' })
+   }
+
+   bot.respawn = respawn
+diff --git a/node_modules/mineflayer/lib/plugins/inventory.js b/node_modules/mineflayer/lib/plugins/inventory.js
+--- a/node_modules/mineflayer/lib/plugins/inventory.js
++++ b/node_modules/mineflayer/lib/plugins/inventory.js
+@@ -1,6 +1,7 @@
+ const assert = require('assert')
+ const { Vec3 } = require('vec3')
+ const { once, sleep, createDoneTask, createTask, withTimeout } = require('../promise_utils')
++const { getPlayerActionIds } = require('../playerActionIds')
+ const { toNotchianYaw, toNotchianPitch } = require('../conversions')
+
+ module.exports = inject
+@@ -25,9 +26,9 @@
+ function inject (bot, { hideErrors }) {
+   const Item = require('prismarine-item')(bot.registry)
+   const windows = require('prismarine-windows')(bot.version)
++  const ChatMessage = require('prismarine-chat')(bot.registry)
+
+   let eatingTask = createDoneTask()
+-  let sequence = 0
+
+   let nextActionNumber = 0 // < 1.17
+   let stateId = -1
+@@ -118,8 +119,9 @@
+   }
+
+   function activateItem (offHand = false) {
++    // use_item must not be sent for an empty hand
++    if (!(offHand ? bot.inventory.slots[45] : bot.heldItem)) return
+     bot.usingHeldItem = true
+-    sequence++
+
+     if (bot.supportFeature('useItemWithBlockPlace')) {
+       bot._client.write('block_place', {
+@@ -133,7 +135,7 @@
+     } else if (bot.supportFeature('useItemWithOwnPacket')) {
+       bot._client.write('use_item', {
+         hand: offHand ? 1 : 0,
+-        sequence,
++        sequence: bot._nextSequence(),
+         rotation: {
+           x: toNotchianYaw(bot.entity.yaw),
+           y: toNotchianPitch(bot.entity.pitch)
+@@ -144,7 +146,7 @@
+
+   function deactivateItem () {
+     const body = {
+-      status: 5,
++      status: getPlayerActionIds(bot).releaseUseItem,
+       location: new Vec3(0, 0, 0),
+       face: 5
+     }
+@@ -195,9 +197,12 @@
+   async function activateBlock (block, direction, cursorPos) {
+     direction = direction ?? new Vec3(0, 1, 0)
+     const directionNum = vectorToDirection(direction) // The packet needs a number as the direction
+-    cursorPos = cursorPos ?? new Vec3(0.5, 0.5, 0.5)
++    // The cursor must lie on the clicked face
++    cursorPos = cursorPos ?? new Vec3(0.5 + direction.x * 0.5, 0.5 + direction.y * 0.5, 0.5 + direction.z * 0.5)
+     // TODO: tell the server that we are not sneaking while doing this
+-    await bot.lookAt(block.position.offset(0.5, 0.5, 0.5), false)
++    // The point the packet reports is the one the vanilla client's crosshair ray hit, so the head
++    // faces it; looking at the block's middle instead claims a hit the rotation cannot produce.
++    await bot.lookAt(block.position.plus(cursorPos), false)
+     // place block message
+     // TODO: logic below can likely be simplified
+     if (bot.supportFeature('blockPlaceHasHeldItem')) {
+@@ -236,7 +241,7 @@
+         cursorY: cursorPos.y,
+         cursorZ: cursorPos.z,
+         insideBlock: false,
+-        sequence: 0, // 1.19.0+
++        sequence: bot._nextSequence(), // 1.19.0+
+         worldBorderHit: false // 1.21.3+
+       })
+     }
+@@ -478,6 +483,14 @@
+     // crafting area, including picking up the result (which consumes the
+     // ingredients). Waiting for that resync on result clicks too keeps
+     // follow-up clicks and close_window from racing ahead of the craft.
++    if (bot.supportFeature('stateIdUsed') &&
++      ((window.type === 'minecraft:inventory' && slot >= 0 && slot <= 4) ||
++       (window.type === 'minecraft:crafting' && slot >= 0 && slot <= 9))) {
++      // Modern servers need not change the result slot for every click.
++      // Confirm the click with a full authoritative window snapshot instead.
++      await syncWindow(window)
++      return
++    }
+     if (window.type === 'minecraft:inventory') {
+       if (slot >= 0 && slot <= 4) {
+         await once(bot.inventory, 'updateSlot:0')
+@@ -709,9 +722,23 @@
+     confirmTransaction(packet.windowId, packet.action, packet.accepted)
+   })
+
++  // Slot the server holds as this client's selection; 0 after every login
++  let carriedIndex = 0
++  // A serverbound held_item_slot goes out iff bot.quickBarSlot differs from
++  // carriedIndex, whichever side selected the slot
++  bot._ensureHasSentCarriedItem = () => {
++    if (bot.quickBarSlot === carriedIndex) return
++    carriedIndex = bot.quickBarSlot
++    bot._client.write('held_item_slot', { slotId: carriedIndex })
++  }
++  bot._client.on('login', () => { carriedIndex = 0 })
++  // A server-sent slot outside the hotbar is ignored
+   bot._client.on('held_item_slot', (packet) => {
+-    // held item change
+-    bot.setQuickBarSlot(packet.slot)
++    if (packet.slot < 0 || packet.slot >= 9) return
++    const changed = packet.slot !== bot.quickBarSlot
++    bot.quickBarSlot = packet.slot
++    bot._ensureHasSentCarriedItem()
++    if (changed) updateHeldItem()
+   })
+
+   function prepareWindow (window) {
+@@ -738,8 +765,10 @@
+   bot._client.on('open_window', (packet) => {
+     // open window
+     lastClosedWindow = null
++    // The title is a chat component whose wire shape depends on the version
++    // (JSON string, or an NBT string/compound); window.title is always a ChatMessage.
+     bot.currentWindow = windows.createWindow(packet.windowId,
+-      packet.inventoryType, packet.windowTitle, packet.slotCount)
++      packet.inventoryType, ChatMessage.fromNotch(packet.windowTitle), packet.slotCount)
+     prepareWindow(bot.currentWindow)
+   })
+   bot._client.on('open_horse_window', (packet) => {
+diff --git a/node_modules/mineflayer/lib/plugins/physics.js b/node_modules/mineflayer/lib/plugins/physics.js
+--- a/node_modules/mineflayer/lib/plugins/physics.js
++++ b/node_modules/mineflayer/lib/plugins/physics.js
+@@ -74,20 +74,30 @@
+       catchupTicks++
+       if (catchupTicks >= PHYSICS_CATCHUP_TICKS) break
+     }
+-  }
++    // Whole ticks past the cap are dropped, never replayed: the accumulator holds less than one tick here.
++    timeAccumulator %= PHYSICS_TIMESTEP
++  }
++
++  // 1.21.2+ clients end every tick with a tick_end packet, sent after that tick's movement packet
++  const sendsTickEnd = bot.supportFeature('sendsClientTickEndPacket')
+
+   function tickPhysics (now) {
+     if (bot._client.state !== 'play') return // do nothing outside of the play state (e.g. server transfer configuration phase)
++    const answeredTeleport = flushReplies()
+     if (!bot.entity?.position || !Number.isFinite(bot.entity.position.x)) return // entity not ready
+-    if (bot.blockAt(bot.entity.position) == null) return // check if chunk is unloaded
+-    if (bot.physicsEnabled && shouldUsePhysics) {
+-      physics.simulatePlayer(new PlayerState(bot, controlState), world).apply(bot)
+-      bot.emit('physicsTick')
+-      bot.emit('physicTick') // Deprecated, only exists to support old plugins. May be removed in the future
+-    }
+-    if (shouldUsePhysics) {
+-      updatePosition(now)
+-    }
++    if (bot.blockAt(bot.entity.position) != null) { // otherwise the chunk is unloaded: no simulation
++      if (bot.physicsEnabled && shouldUsePhysics) {
++        physics.simulatePlayer(new PlayerState(bot, controlState), world).apply(bot)
++        bot.emit('physicsTick')
++        bot.emit('physicTick') // Deprecated, only exists to support old plugins. May be removed in the future
++      }
++      // Paper 26.3 accepts at most one position-bearing packet per client tick.
++      // A queued teleport reply already sent position_look in this tick.
++      if (shouldUsePhysics && !(bot.version === '26.3' && answeredTeleport)) {
++        updatePosition(now)
++      }
++    }
++    if (sendsTickEnd) bot._client.write('tick_end', {})
+   }
+
+   // remove this when 'physicTick' is removed
+@@ -98,10 +108,15 @@
+   function cleanup () {
+     clearInterval(doPhysicsTimer)
+     doPhysicsTimer = null
++    cancelRespawnReply()
++    clearTimeout(replyTimer)
++    replyTimer = null
++    pendingReplies.length = 0
+   }
+
+   function sendPacketPosition (position, onGround) {
+     // sends data, no logic
++    if (bot._client.state !== 'play') return
+     if (!Number.isFinite(position.x) || !Number.isFinite(position.y) || !Number.isFinite(position.z)) return
+     const oldPos = new Vec3(lastSent.x, lastSent.y, lastSent.z)
+     lastSent.x = position.x
+@@ -115,6 +130,7 @@
+
+   function sendPacketLook (yaw, pitch, onGround) {
+     // sends data, no logic
++    if (bot._client.state !== 'play') return
+     const oldPos = new Vec3(lastSent.x, lastSent.y, lastSent.z)
+     lastSent.yaw = yaw
+     lastSent.pitch = pitch
+@@ -126,6 +142,7 @@
+
+   function sendPacketPositionAndLook (position, yaw, pitch, onGround) {
+     // sends data, no logic
++    if (bot._client.state !== 'play') return
+     if (!Number.isFinite(position.x) || !Number.isFinite(position.y) || !Number.isFinite(position.z)) return
+     const oldPos = new Vec3(lastSent.x, lastSent.y, lastSent.z)
+     lastSent.x = position.x
+@@ -239,7 +256,7 @@
+     }
+     bot._client.write('entity_action', {
+       entityId: bot.entity.id,
+-      actionId: bot.supportFeature('entityActionUsesStringMapper') ? 'start_elytra_flying' : 8,
++      actionId: 'start_fall_flying',
+       jumpBoost: 0
+     })
+   }
+@@ -254,9 +271,7 @@
+     } else if (control === 'sprint') {
+       bot._client.write('entity_action', {
+         entityId: bot.entity.id,
+-        actionId: bot.supportFeature('entityActionUsesStringMapper')
+-          ? (state ? 'start_sprinting' : 'stop_sprinting')
+-          : (state ? 3 : 4),
++        actionId: state ? 'start_sprinting' : 'stop_sprinting',
+         jumpBoost: 0
+       })
+     } else if (control === 'sneak') {
+@@ -271,7 +286,7 @@
+         // Legacy entity_action approach for older versions
+         bot._client.write('entity_action', {
+           entityId: bot.entity.id,
+-          actionId: state ? 0 : 1,
++          actionId: state ? 'start_sneaking' : 'stop_sneaking',
+           jumpBoost: 0
+         })
+       }
+@@ -293,6 +308,7 @@
+
+   for (const control of Object.keys(controlState)) {
+     Object.defineProperty(bot.controlState, control, {
++      enumerable: true,
+       get () {
+         return controlState[control]
+       },
+@@ -371,7 +387,37 @@
+   })
+
+   // player position and look (clientbound)
++  // The vanilla client hands every play packet to the client thread, which drains the queue at the
++  // start of a tick (PacketUtils.ensureRunningOnSameThread) and writes each reply as the packet is
++  // handled. So a teleport is answered at most once per tick however fast the server sends them,
++  // and replies to different packets (a pong, a teleport confirm) leave in packet arrival order.
++  const pendingReplies = []
++  let replyTimer = null
++
++  function flushReplies () {
++    clearTimeout(replyTimer)
++    replyTimer = null
++    if (bot._client.state !== 'play') return false
++    let answeredTeleport = false
++    while (pendingReplies.length) {
++      const reply = pendingReplies.shift()
++      reply()
++      answeredTeleport ||= reply.teleport === true
++    }
++    return answeredTeleport
++  }
++
++  bot._replyOnNextTick = (reply) => {
++    pendingReplies.push(reply)
++    // While no tick is running (the login packet starts it) a reply waits at most one tick.
++    if (doPhysicsTimer === null && replyTimer === null) replyTimer = setTimeout(flushReplies, PHYSICS_INTERVAL_MS)
++  }
++  // The teleport's state is applied as the packet arrives, like the handlers around it
++  // (player_rotation, entity_velocity), so a later packet is not overwritten by an earlier teleport.
++  // Only the reply waits for the next tick, carrying the values this teleport set.
+   bot._client.on('position', (packet) => {
++    // A newer teleport supersedes the one a deferred reply would answer.
++    cancelRespawnReply()
+     // Is this necessary? Feels like it might wrongly overwrite hitbox size sometimes
+     // e.g. when crouching/crawling/swimming. Can someone confirm?
+     bot.entity.height = 1.8
+@@ -417,10 +463,35 @@
+
+     bot.entity.yaw = conv.fromNotchianYaw(newYaw)
+     bot.entity.pitch = conv.fromNotchianPitch(newPitch)
+-    bot.entity.onGround = false
+-
++    bot.jumpTicks = 0
++
++    const teleportPos = pos.clone()
++    const reply = () => answerTeleport(packet.teleportId, teleportPos, newYaw, newPitch)
++    reply.teleport = true
++    // Two teleports in one tick (join + /tp, say): only the newest one is awaited by the server. 26.3 kicks
++    // ("Invalid move player packet received") when the stale one is still confirmed with its old position.
++    // Older servers ignore a stale id, and every queued teleport keeps its reply, in arrival order.
++    if (bot.supportFeature('teleportConfirmHasPosition')) {
++      for (let i = pendingReplies.length - 1; i >= 0; i--) {
++        if (pendingReplies[i].teleport) pendingReplies.splice(i, 1)
++      }
++    }
++    bot._replyOnNextTick(reply)
++  })
++
++  function answerTeleport (teleportId, pos, yaw, pitch) {
+     if (bot.supportFeature('teleportUsesOwnPacket')) {
+-      bot._client.write('teleport_confirm', { teleportId: packet.teleportId })
++      // 26.3+ (protocol 777): accept_teleportation echoes back the resolved position/rotation, not just the id
++      // (the server kicks with "Failed to decode packet 'serverbound/minecraft:accept_teleportation'" otherwise).
++      // Older versions only serialize teleportId, so the extra fields are ignored there.
++      bot._client.write('teleport_confirm', { teleportId, x: pos.x, y: pos.y, z: pos.z, yRot: yaw, xRot: pitch })
++    }
++
++    const confirmMove = () => {
++      shouldUsePhysics = true
++      lastSentYaw = conv.fromNotchianYaw(yaw)
++      lastSentPitch = conv.fromNotchianPitch(pitch)
++      bot.emit('forcedMove')
+     }
+
+     // After death/respawn, delay the forced position_look response.
+@@ -428,30 +499,27 @@
+     // on older servers, but the server needs it to complete the respawn.
+     if (respawnTimer > 0 && Date.now() - respawnTimer < 2000) {
+       respawnTimer = 0 // only delay once
+-      const delayedPos = pos.clone()
+-      const delayedYaw = newYaw
+-      const delayedPitch = newPitch
+-      const delayedOnGround = bot.entity.onGround
+-      setTimeout(() => {
+-        sendPacketPositionAndLook(delayedPos, delayedYaw, delayedPitch, delayedOnGround)
+-        shouldUsePhysics = true
+-        bot.jumpTicks = 0
+-        lastSentYaw = bot.entity.yaw
+-        lastSentPitch = bot.entity.pitch
+-        bot.emit('forcedMove')
++      respawnReply = setTimeout(() => {
++        respawnReply = null
++        const completeRespawn = () => {
++          sendPacketPositionAndLook(pos, yaw, pitch, false)
++          confirmMove()
++        }
++        if (bot.version === '26.3') {
++          // Keep the delayed reply inside a physics tick, before tick_end.
++          // A timer callback can otherwise race that tick's normal position.
++          completeRespawn.teleport = true
++          bot._replyOnNextTick(completeRespawn)
++        } else {
++          completeRespawn()
++        }
+       }, 1500)
+       return
+     }
+
+-    sendPacketPositionAndLook(pos, newYaw, newPitch, bot.entity.onGround)
+-
+-    shouldUsePhysics = true
+-    bot.jumpTicks = 0
+-    lastSentYaw = bot.entity.yaw
+-    lastSentPitch = bot.entity.pitch
+-
+-    bot.emit('forcedMove')
+-  })
++    sendPacketPositionAndLook(pos, yaw, pitch, false)
++    confirmMove()
++  }
+
+   bot.waitForTicks = async function (ticks) {
+     if (ticks <= 0) return
+@@ -476,14 +544,35 @@
+   }
+
+   let respawnTimer = 0
++  // The deferred respawn reply answers one teleport of the current play session. The server only
++  // accepts a reply to its latest teleport, and once the client leaves play (start_configuration)
++  // or a new session begins (login) the position it carries means nothing to the server and the
++  // play-state packet cannot be written anyway.
++  let respawnReply = null
++  function cancelRespawnReply () {
++    clearTimeout(respawnReply)
++    respawnReply = null
++  }
+   bot.on('mount', () => { shouldUsePhysics = false })
+   bot.on('death', () => {
+     shouldUsePhysics = false
+     respawnTimer = Date.now()
+   })
+-  bot.on('respawn', () => { shouldUsePhysics = false })
++  bot.on('respawn', () => {
++    shouldUsePhysics = false
++    // A teleport queued before the respawn positioned the bot in the old world; answering it now
++    // would turn physics back on before the server has placed the bot in the new one. Pongs stay
++    // queued, as transaction-ordering anticheats expect every ping answered in order.
++    for (let i = pendingReplies.length - 1; i >= 0; i--) {
++      if (pendingReplies[i].teleport) pendingReplies.splice(i, 1)
++    }
++  })
+   bot.on('login', () => {
+     shouldUsePhysics = false
++    cancelRespawnReply()
++    // A reply still queued here belongs to the world the bot just left, and its id means nothing
++    // to the server it is about to talk to.
++    pendingReplies.length = 0
+     if (doPhysicsTimer === null) {
+       lastPhysicsFrameTime = performance.now()
+       doPhysicsTimer = setInterval(doPhysics, PHYSICS_INTERVAL_MS)
+@@ -494,7 +583,14 @@
+   // are not allowed. Physics is re-enabled by the position packet handler once
+   // the server finishes configuration and play resumes.
+   if (hasConfigurationState) {
+-    bot._client.on('start_configuration', () => { shouldUsePhysics = false })
+-  }
++    bot._client.on('start_configuration', () => {
++      shouldUsePhysics = false
++      cancelRespawnReply()
++    })
++  }
++  // Replies queued in play are meaningless once the client leaves it (e.g. reconfiguration).
++  bot._client.on('state', (state) => {
++    if (state !== 'play') pendingReplies.length = 0
++  })
+   bot.on('end', cleanup)
+ }
+diff --git a/node_modules/mineflayer/lib/plugins/place_entity.js b/node_modules/mineflayer/lib/plugins/place_entity.js
+--- a/node_modules/mineflayer/lib/plugins/place_entity.js
++++ b/node_modules/mineflayer/lib/plugins/place_entity.js
+@@ -1,4 +1,5 @@
+ const assert = require('assert')
++const { toNotchianYaw, toNotchianPitch } = require('../conversions')
+
+ module.exports = inject
+
+@@ -36,8 +37,14 @@
+
+     if (type === 'boat') {
+       if (bot.supportFeature('useItemWithOwnPacket')) {
++        // The same use_item as bot.activateItem(), so it takes the next shared sequence value
+         bot._client.write('use_item', {
+-          hand: options.offhand ? 1 : 0
++          hand: options.offhand ? 1 : 0,
++          sequence: bot._nextSequence(), // 1.19.0+
++          rotation: { // 1.21.2+
++            x: toNotchianYaw(bot.entity.yaw),
++            y: toNotchianPitch(bot.entity.pitch)
++          }
+         })
+       } else {
+         bot._client.write('block_place', {
+diff --git a/node_modules/mineflayer/lib/plugins/resource_pack.js b/node_modules/mineflayer/lib/plugins/resource_pack.js
+--- a/node_modules/mineflayer/lib/plugins/resource_pack.js
++++ b/node_modules/mineflayer/lib/plugins/resource_pack.js
+@@ -1,9 +1,6 @@
+-const UUID = require('uuid-1345')
+-
+ module.exports = inject
+
+ function inject (bot) {
+-  let uuid
+   let latestHash
+   let latestUUID
+   let activeResourcePacks = {}
+@@ -15,12 +12,11 @@
+   }
+
+   bot._client.on('add_resource_pack', (data) => { // Emits the same as resource_pack_send but sends uuid rather than hash because that's how active packs are tracked
+-    const uuid = new UUID(data.uuid)
+-    // Adding the pack to a set by uuid
+-    latestUUID = uuid
+-    activeResourcePacks[uuid] = data.url
++    // latestUUID must stay the wire UUID string: a uuid-1345 object serializes to 16 zero bytes.
++    latestUUID = data.uuid
++    activeResourcePacks[data.uuid] = data.url
+
+-    bot.emit('resourcePack', data.url, uuid)
++    bot.emit('resourcePack', data.url, data.uuid)
+     // The server holds the configuration phase (e.g. a Velocity server transfer)
+     // open until the pack is answered, so accept it there to let it complete
+     if (bot._client.state === 'configuration') acceptResourcePack()
+@@ -33,7 +29,7 @@
+     } else {
+       // Try to remove uuid from set
+       try {
+-        delete activeResourcePacks[new UUID(data.uuid)]
++        delete activeResourcePacks[data.uuid]
+       } catch (error) {
+         console.error('Tried to remove UUID but it was not in the active list.')
+       }
+@@ -42,9 +38,8 @@
+
+   bot._client.on('resource_pack_send', (data) => {
+     if (bot.supportFeature('resourcePackUsesUUID')) {
+-      uuid = new UUID(data.uuid)
+-      bot.emit('resourcePack', uuid, data.url)
+-      latestUUID = uuid
++      bot.emit('resourcePack', data.uuid, data.url)
++      latestUUID = data.uuid
+     } else {
+       bot.emit('resourcePack', data.url, data.hash)
+       latestHash = data.hash
+diff --git a/node_modules/mineflayer/lib/plugins/scoreboard.js b/node_modules/mineflayer/lib/plugins/scoreboard.js
+--- a/node_modules/mineflayer/lib/plugins/scoreboard.js
++++ b/node_modules/mineflayer/lib/plugins/scoreboard.js
+@@ -38,26 +38,37 @@
+     }
+   })
+
++  // An absent (or, before 1.20.3, empty) objective name means every objective. A named objective the
++  // bot does not know has nothing to remove, so it must not fall through to clearing every objective.
++  function removeScore (objectiveName, itemName) {
++    if (objectiveName) {
++      const scoreboard = scoreboards[objectiveName]
++      if (scoreboard === undefined || !(itemName in scoreboard.itemsMap)) return
++      const removed = scoreboard.remove(itemName)
++      return bot.emit('scoreRemoved', scoreboard, removed)
++    }
++
++    for (const sb of Object.values(scoreboards)) {
++      if (itemName in sb.itemsMap) {
++        const removed = sb.remove(itemName)
++        bot.emit('scoreRemoved', sb, removed)
++      }
++    }
++  }
++
+   bot._client.on('scoreboard_score', (packet) => {
+     const scoreboard = scoreboards[packet.scoreName]
+-    if (scoreboard !== undefined && packet.action === 0) {
+-      const updated = scoreboard.add(packet.itemName, packet.value)
+-      bot.emit('scoreUpdated', scoreboard, updated)
+-    }
++    // 1.20.3 dropped the action field: the packet only ever sets a score, and a removal arrives as
++    // reset_score. Before that, action 1 meant the score was removed and carried no value.
++    if (packet.action === 1) return removeScore(packet.scoreName, packet.itemName)
++    if (scoreboard === undefined) return
++    const updated = scoreboard.add(packet.itemName, packet.value, packet.display_name)
++    bot.emit('scoreUpdated', scoreboard, updated)
++  })
+
+-    if (packet.action === 1) {
+-      if (scoreboard !== undefined) {
+-        const removed = scoreboard.remove(packet.itemName)
+-        return bot.emit('scoreRemoved', scoreboard, removed)
+-      }
+-
+-      for (const sb of Object.values(scoreboards)) {
+-        if (packet.itemName in sb.itemsMap) {
+-          const removed = sb.remove(packet.itemName)
+-          return bot.emit('scoreRemoved', sb, removed)
+-        }
+-      }
+-    }
++  // 1.20.3+.
++  bot._client.on('reset_score', (packet) => {
++    removeScore(packet.objective_name, packet.entity_name)
+   })
+
+   bot._client.on('scoreboard_display_objective', (packet) => {
+@@ -72,4 +83,14 @@
+
+   bot.scoreboards = scoreboards
+   bot.scoreboard = ScoreBoard.positions
++
++  // No objective or display slot survives a login; the dropped objectives emit no scoreboardDeleted and the objects stay the same.
++  bot._client.on('login', () => {
++    for (const name of Object.keys(scoreboards)) delete scoreboards[name]
++    for (const position of Object.keys(ScoreBoard.positions)) {
++      // The named slots are accessors over the numeric slots and must stay.
++      if (Object.getOwnPropertyDescriptor(ScoreBoard.positions, position).get) continue
++      delete ScoreBoard.positions[position]
++    }
++  })
+ }
+diff --git a/node_modules/mineflayer/lib/plugins/sequence.js b/node_modules/mineflayer/lib/plugins/sequence.js
+new file mode 100644
+--- /dev/null
++++ b/node_modules/mineflayer/lib/plugins/sequence.js
+@@ -0,0 +1,10 @@
++module.exports = inject
++
++// One block prediction sequence shared by dig start/stop, use_item_on and use_item. Sent values
++// start at 1; abort, release and drop actions send 0 and must not consume a value. Versions
++// before 1.19 have no sequence field, so the value is simply not serialized there.
++function inject (bot) {
++  let sequence = 0
++
++  bot._nextSequence = () => ++sequence
++}
+diff --git a/node_modules/mineflayer/lib/plugins/simple_inventory.js b/node_modules/mineflayer/lib/plugins/simple_inventory.js
+--- a/node_modules/mineflayer/lib/plugins/simple_inventory.js
++++ b/node_modules/mineflayer/lib/plugins/simple_inventory.js
+@@ -53,9 +53,7 @@
+     assert.ok(slot < 9)
+     if (bot.quickBarSlot === slot) return
+     bot.quickBarSlot = slot
+-    bot._client.write('held_item_slot', {
+-      slotId: slot
+-    })
++    bot._ensureHasSentCarriedItem()
+     bot.updateHeldItem()
+   }
+
+diff --git a/node_modules/mineflayer/lib/plugins/team.js b/node_modules/mineflayer/lib/plugins/team.js
+--- a/node_modules/mineflayer/lib/plugins/team.js
++++ b/node_modules/mineflayer/lib/plugins/team.js
+@@ -39,7 +39,7 @@
+           delete bot.teamMap[member]
+         })
+         delete teams[teamName]
+-        bot.emit('teamRemoved', teams[teamName])
++        bot.emit('teamRemoved', team)
+         break
+
+       case 'change':
+@@ -87,4 +87,10 @@
+
+   bot.teams = teams
+   bot.teamMap = {}
++
++  // No team survives a login; the dropped teams emit no teamRemoved and the objects stay the same.
++  bot._client.on('login', () => {
++    for (const teamName of Object.keys(teams)) delete teams[teamName]
++    for (const member of Object.keys(bot.teamMap)) delete bot.teamMap[member]
++  })
+ }
+diff --git a/node_modules/mineflayer/lib/scoreboard.js b/node_modules/mineflayer/lib/scoreboard.js
+--- a/node_modules/mineflayer/lib/scoreboard.js
++++ b/node_modules/mineflayer/lib/scoreboard.js
+@@ -14,20 +14,22 @@
+       this.itemsMap = {}
+     }
+
++    // The objective's title is a plain string on 1.8, a JSON component from 1.13 and an NBT
++    // component from 1.20.3; only the middle one used to survive, and only its top-level text.
+     setTitle (title) {
+-      try {
+-        this.title = JSON.parse(title).text // version>1.13
+-      } catch {
+-        this.title = title
+-      }
++      this.title = ChatMessage.fromNotch(title)
+     }
+
+-    add (name, value) {
+-      this.itemsMap[name] = { name, value }
++    add (name, value, display) {
++      // 1.20.3+ may send the component to draw in place of the entry's own name.
++      const displayed = display == null ? null : ChatMessage.fromNotch(display)
+       this.itemsMap[name] = {
+         name,
+         value,
+         get displayName () {
++          if (displayed !== null) {
++            return displayed
++          }
+           if (name in bot.teamMap) {
+             return bot.teamMap[name].displayName(name)
+           }
+@@ -48,18 +50,12 @@
+     }
+   }
+
+-  ScoreBoard.positions = {
+-    get list () {
+-      return this[0]
+-    },
+-
+-    get sidebar () {
+-      return this[1]
+-    },
+-
+-    get belowName () {
+-      return this[2]
+-    }
+-  }
++  // The named slots alias the numeric ones and stay non-enumerable, so
++  // Object.keys/values(bot.scoreboard) only ever yield displayed objectives.
++  ScoreBoard.positions = Object.defineProperties({}, {
++    list: { get () { return this[0] } },
++    sidebar: { get () { return this[1] } },
++    belowName: { get () { return this[2] } }
++  })
+   return ScoreBoard
+ }
+diff --git a/node_modules/mineflayer/lib/version.js b/node_modules/mineflayer/lib/version.js
+--- a/node_modules/mineflayer/lib/version.js
++++ b/node_modules/mineflayer/lib/version.js
+@@ -1,4 +1,4 @@
+-const testedVersions = ['1.8.8', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.5', '1.17.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1']
++const testedVersions = ['1.8.8', '1.9.4', '1.10.2', '1.11.2', '1.12.2', '1.13.2', '1.14.4', '1.15.2', '1.16.5', '1.17.1', '1.18.2', '1.19', '1.19.2', '1.19.3', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21.1', '1.21.3', '1.21.4', '1.21.5', '1.21.6', '1.21.8', '1.21.9', '1.21.11', '26.1', '26.3']
+ module.exports = {
+
+   testedVersions,

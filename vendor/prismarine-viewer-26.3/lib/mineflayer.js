@@ -1,7 +1,7 @@
 const EventEmitter = require('events')
 const { WorldView } = require('../viewer')
 
-module.exports = (bot, { viewDistance = 6, firstPerson = false, port = 3000, prefix = '' }) => {
+module.exports = (bot, { viewDistance = 6, firstPerson = false, port = 3000, prefix = '', assets }) => {
   const stopObserving = require('../viewer/lib/entity/visualState').observeSpawnData(bot)
   const express = require('express')
 
@@ -11,6 +11,7 @@ module.exports = (bot, { viewDistance = 6, firstPerson = false, port = 3000, pre
   const io = require('socket.io')(http, { path: prefix + '/socket.io' })
 
   const { setupRoutes } = require('./common')
+  if (assets) app.use(express.static(assets))
   setupRoutes(app, prefix)
 
   const sockets = []
@@ -70,6 +71,7 @@ module.exports = (bot, { viewDistance = 6, firstPerson = false, port = 3000, pre
       worldView.updatePosition(bot.entity.position)
     }
 
+    botPosition()
     bot.on('move', botPosition)
     worldView.listenToBot(bot)
     socket.on('disconnect', () => {
@@ -79,15 +81,10 @@ module.exports = (bot, { viewDistance = 6, firstPerson = false, port = 3000, pre
     })
   })
 
-  http.listen(port, () => {
-    console.log(`Prismarine viewer web server running on *:${port}`)
-  })
-
+  http.listen(port, '127.0.0.1')
   bot.viewer.close = () => {
     stopObserving()
-    http.close()
-    for (const socket of sockets) {
-      socket.disconnect()
-    }
+    io.close()
   }
+  return http
 }

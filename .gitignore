@@ -31,3 +31,6 @@ __pycache__/
 
 # Generated augments
 src/agent/commands/tools/augments/
+*.tgz
+.agentcraft/
+/NOTICES.txt

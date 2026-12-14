@@ -1,3 +1,4 @@
+import { botPath } from '../config/paths.js';
 import minecraftData from 'minecraft-data';
 import settings from '../agent/settings.js';
 import { guardBotActions } from '../agent/action_context.js';
@@ -6,7 +7,6 @@ import prismarine_items from 'prismarine-item';
 import { pathfinder } from 'mineflayer-pathfinder';
 import { plugin as pvp } from 'mineflayer-pvp';
 import { plugin as collectblock } from 'mineflayer-collectblock';
-import { loader as autoEat } from 'mineflayer-auto-eat';
 import plugin from 'mineflayer-armor-manager';
 const armorManager = plugin;
 let mc_version = settings.minecraft_version;
@@ -157,7 +157,8 @@ export function throttlePositionPackets(bot) {
 export function initBot(username) {
     mc_version = settings.minecraft_version;
     const options = {
-        username: username,
+        username: settings.auth === 'microsoft' ? settings.account || username : username,
+        profilesFolder: botPath(username, 'auth'),
         host: settings.host,
         port: settings.port,
         auth: settings.auth,
@@ -178,27 +179,9 @@ export function initBot(username) {
 
     throttlePositionPackets(bot);
 
-    // Suppress PartialReadError for non-critical packets
-    // Paper servers sometimes send packets that node-minecraft-protocol
-    // can't fully parse (scoreboard, resource_pack, custom_payload, etc.)
-    // These errors crash the bot but the packets aren't needed for gameplay
-    const originalEmit = bot._client.emit.bind(bot._client);
-    bot._client.emit = function(event, ...args) {
-        if (event === 'error' && args[0]) {
-            const err = args[0];
-            const errStr = err instanceof Error ? err.message : String(err);
-            if (errStr.includes('PartialReadError')) {
-                console.warn('[mcdata] Suppressed PartialReadError:', errStr.substring(0, 120));
-                return true; // Swallow the error
-            }
-        }
-        return originalEmit(event, ...args);
-    };
-
     bot.loadPlugin(pathfinder);
     bot.loadPlugin(pvp);
     bot.loadPlugin(collectblock);
-    bot.loadPlugin(autoEat);
     bot.loadPlugin(armorManager); // auto equip armor
     bot.once('spawn', () => guardBotActions(bot));
     bot.once('resourcePack', () => {
@@ -265,11 +248,32 @@ export function actsWhenClicked(blockName) {
     return ACTS_WHEN_CLICKED.has(blockName) || ACTS_WHEN_CLICKED_ENDINGS.some(ending => blockName.endsWith(ending));
 }
 
+// The three air blocks Minecraft has. A plain name test (includes('air')) also matches *_stairs.
+const AIR_BLOCKS = new Set(['air', 'cave_air', 'void_air']);
+export function isAir(blockName) {
+    return AIR_BLOCKS.has(blockName);
+}
+
 // The game's own names carry a `minecraft:` namespace, which models often write. The data is keyed by the
 // bare name, so the namespace is dropped before a lookup.
 export function normalizeMinecraftName(name) {
     return typeof name === 'string' && name.startsWith('minecraft:') ? name.slice('minecraft:'.length) : name;
 }
+
+// Items that place a block of another name. The inventory holds the item; the
+// world, the registry states and /setblock use the block's name.
+const PLACED_BLOCKS = {
+    redstone: 'redstone_wire', string: 'tripwire', wheat_seeds: 'wheat', beetroot_seeds: 'beetroots',
+    carrot: 'carrots', potato: 'potatoes', melon_seeds: 'melon_stem', pumpkin_seeds: 'pumpkin_stem',
+    torchflower_seeds: 'torchflower_crop', pitcher_pod: 'pitcher_crop', sweet_berries: 'sweet_berry_bush',
+    cocoa_beans: 'cocoa', glow_berries: 'cave_vines', water_bucket: 'water', lava_bucket: 'lava',
+    powder_snow_bucket: 'powder_snow',
+};
+const PLACING_ITEMS = Object.fromEntries(Object.entries(PLACED_BLOCKS).map(([item, block]) => [block, item]));
+/** The block an item or block name puts in the world. */
+export const placedBlockName = name => PLACED_BLOCKS[name] ?? name;
+/** The item to hold, or to have, to place an item or block name. */
+export const placingItemName = name => PLACING_ITEMS[name] ?? name;
 
 export function getItemId(itemName) {
     let item = mcdata.itemsByName[normalizeMinecraftName(itemName)];
