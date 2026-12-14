@@ -1,3 +1,4 @@
+import {botPath} from '../../src/config/paths.js';
 // End-to-end MindServer -> Agent -> MissionRuntime, with actual game actions.
 import {spawn} from 'node:child_process';
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import {vanillaFixture,delay,waitFor} from './vanilla_fixture.js';
 const fixture=await vanillaFixture(55930),name=`Mission${Date.now()%100000000}`,mindPort=8084;
 let child,socket,log='';const results=[];
 const call=(role,name,args={})=>({role,calls:[{id:`${name}-${Math.random()}`,name,arguments:args}]});
-const root=path.resolve('bots',name,'missions');
+const root=botPath(name,'missions');
 function state(){try{for(const dir of fs.readdirSync(root)){const f=path.join(root,dir,'state.json');if(fs.existsSync(f))return JSON.parse(fs.readFileSync(f));}}catch{}return null;}
 function mission(){const s=state();return s?.missions.find(m=>m.id===s.active);}
 const transcript=path.join(fixture.dir,'replies.json'),profilePath=path.join(fixture.dir,'profile.json');
@@ -55,4 +56,4 @@ try{
     results.push({name:'full process restart with load_memory=false preserves pause and resumes real mining',status:'passed'});
     console.log(JSON.stringify({status:'passed',results,dir:fixture.dir}));
 }catch(error){console.error(error);results.push({status:'failed',error:error.stack});process.exitCode=1;}
-finally{socket?.close();await stop();await fixture.stop();fs.writeFileSync(path.join(fixture.dir,'harness-results.json'),JSON.stringify(results,null,2));fs.rmSync(path.resolve('bots',name),{recursive:true,force:true});}
+finally{socket?.close();await stop();await fixture.stop();fs.writeFileSync(path.join(fixture.dir,'harness-results.json'),JSON.stringify(results,null,2));fs.rmSync(botPath(name),{recursive:true,force:true});}

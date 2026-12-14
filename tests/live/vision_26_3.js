@@ -5,7 +5,8 @@ import {once} from 'node:events';
 import {vanillaFixture,delay} from './vanilla_fixture.js';
 import cfg from '../../settings.js';
 import {setSettings} from '../../src/agent/settings.js';
-import {GPT} from '../../src/models/gpt.js';
+import {createModel} from '../../src/models/_model_map.js';
+import {Workspace,workerSettings} from '../../src/config/workspace.js';
 import {sendToolRequest} from '../../src/models/_tool_request.js';
 import {MissionRuntime} from '../../src/agent/autonomy/runtime.js';
 import {MissionStore} from '../../src/agent/autonomy/store.js';
@@ -46,14 +47,29 @@ try{
  report.images.push(path.resolve(undergroundFile));
  console.log('UNDERGROUND',path.resolve(undergroundFile));
  if(process.argv.includes('--model')){
-  const profile=JSON.parse(fs.readFileSync('andy.json')),model=new GPT(profile.model.model,profile.model.url,{max_tokens:1024});
-  model.capabilities=profile.model.capabilities;
+  const workspace = new Workspace();
+  const data = workspace.load();
+  const selected = data.profiles.find(b => b.images && b.enabled);
+  assert.ok(selected, 'Use agentcraft setup to enable an image-capable model');
+  const provider = data.providers.find(p => p.id === selected.provider);
+  const native = provider.type === 'ollama';
+  process.env[native ? 'AGENTCRAFT_OLLAMA_KEY' : 'OPENAI_API_KEY'] = workspace.key(provider);
+  const {profile} = workerSettings(data,selected);
+  const model = createModel(profile.model);
   let imageSent=false;
-  const create=model.openai.chat.completions.create.bind(model.openai.chat.completions);
-  model.openai.chat.completions.create=(pack,options)=>{
-    imageSent=pack.messages.some(m=>Array.isArray(m.content)&&m.content.some(c=>c.type==='image_url'));
-    return create(pack,options);
-  };
+  if (native) {
+    const send=model.send.bind(model);
+    model.send=(route,body,options)=>{
+      imageSent=body.messages.some(m=>m.images?.some(image=>Buffer.from(image,'base64').equals(fs.readFileSync(undergroundFile))));
+      return send(route,body,options);
+    };
+  } else {
+    const create=model.openai.chat.completions.create.bind(model.openai.chat.completions);
+    model.openai.chat.completions.create=(pack,options)=>{
+      imageSent=pack.messages.some(m=>Array.isArray(m.content)&&m.content.some(c=>c.type==='image_url'));
+      return create(pack,options);
+    };
+  }
   const store=new MissionStore(path.join(fixture.dir,'vision-mission'),'test');store.create('描述截圖中左右兩面牆的顏色與中央物件，使用繁體中文。','Tester');
   store.read(1);store.setPlan([{id:'see',description:'描述圖片'}]);
   store.mission.recent.push({at:Date.now(),name:'observePosition',args:{},result:{status:'ok',text:'First-person screenshot',attachments:[{type:'image',mimeType:'image/jpeg',path:undergroundFile}]},state:{dimension:bot.game.dimension}});

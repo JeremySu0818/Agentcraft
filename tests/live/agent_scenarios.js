@@ -1,3 +1,4 @@
+import {botPath} from '../../src/config/paths.js';
 // Full MindServer + Agent + vanilla-server scenarios. Defaults to recorded replies;
 // --live-model explicitly uses the model configured in andy.json.
 import {spawn} from 'node:child_process';
@@ -41,8 +42,8 @@ try {
             model_selection:{enabled:true,default_task_model:'worker',models:[{id:'worker',model:replay,notes:'Recorded Task endpoint'}]}};
     const profilePath=path.join(fixture.dir,'profile.json');writeFileSync(profilePath,JSON.stringify(profile));
     child=spawn(process.execPath,['main.js','--profiles',profilePath],{env:{...process.env,SETTINGS_JSON:JSON.stringify({
-        host:'127.0.0.1',port:fixture.port,mindserver_port:mindPort,minecraft_version:'1.21.11',auth:'offline',init_message:'',
-        num_examples:0,max_messages:100,load_memory:false,brain_check_in_seconds:60,agent_max_steps:20,agent_max_tool_calls:40,
+        host:'127.0.0.1',port:fixture.port,mindserver_port:mindPort,minecraft_version:process.env.MC_TEST_VERSION || '1.21.11',auth:'offline',init_message:'',
+        num_examples:0,max_messages:100,load_memory:false,brain_check_in_seconds:60,
     })},stdio:['pipe','pipe','pipe']});
     const capture=data=>{log+=data;appendFileSync(path.join(fixture.dir,'agent-log.txt'),data);};
     child.stdout.on('data',capture);child.stderr.on('data',capture);
@@ -62,7 +63,7 @@ try {
     assert.ok(messages.length>=3,'Native content and per-tool narration must be visible');
     assert.equal(log.includes('full response to ADMIN: ""!'),false,'Legacy inline command path must not execute');
     if(!live) {
-        const saved=JSON.parse(readFileSync(`bots/${name}/memory.json`,'utf8'));
+        const saved=JSON.parse(readFileSync(botPath(name,'memory.json'),'utf8'));
         assert.ok(saved.turns.some(t=>t.content.includes('craftRecipe: [failed]')),'Missing crafting ingredients must return a typed failure');
         assert.equal(saved.agent_system.goals[0].status,'completed');assert.equal(saved.agent_system.lastDirective.model,'worker');
         assert.ok(messages.some(m=>m.includes('gathering the wood')),'Content accompanying a native call must reach chat');

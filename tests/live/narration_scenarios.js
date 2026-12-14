@@ -1,3 +1,4 @@
+import {botPath} from '../../src/config/paths.js';
 // Exercise default single-agent mode with real automatic behaviors and delayed
 // model turns, rather than testing only the optional Brain controller.
 import {spawn} from 'node:child_process';
@@ -34,7 +35,7 @@ try {
         use_function_calling:true,use_brain_agent:false,tool_narration:'periodic',tool_narration_every:3,
         tool_narration_max_silence_seconds:30,modes:{torch_placing:false,item_collecting:false,hunting:false,elbow_room:false,idle_staring:false}}));
     child=spawn(process.execPath,['main.js','--profiles',profile],{env:{...process.env,SETTINGS_JSON:JSON.stringify({
-        host:'127.0.0.1',port:fixture.port,mindserver_port:mindPort,minecraft_version:'1.21.11',auth:'offline',
+        host:'127.0.0.1',port:fixture.port,mindserver_port:mindPort,minecraft_version:process.env.MC_TEST_VERSION || '1.21.11',auth:'offline',
         init_message:'',num_examples:0,max_messages:200,load_memory:false,allow_insecure_coding:false,
     })},stdio:['pipe','pipe','pipe']});
     const capture=data=>{log+=data;appendFileSync(path.join(fixture.dir,'agent-log.txt'),data);};
@@ -54,7 +55,7 @@ try {
     assert.ok(workStates.length>0);assert.ok(workStates.every(idle=>idle===false),'A pending native loop must not look idle to background behaviors');
     assert.equal(state.inventory.counts.torch,17,'Three actual torches should be consumed; repeated placement must consume none');
     assert.ok(!log.includes('Mode torch_placing finished'),'Automatic lighting must not compete during model turns');
-    const saved=JSON.parse(readFileSync(`bots/${name}/memory.json`,'utf8'));
+    const saved=JSON.parse(readFileSync(botPath(name,'memory.json'),'utf8'));
     assert.ok(saved.turns.some(t=>t.content.includes('No placement needed.')),'Repeated placement must be an explicit successful no-op');
     assert.ok(!saved.turns.some(t=>t.role==='system'&&t.content.includes('[failed')),'The automatic/manual sequence must not produce false placement failures');
     assert.ok(messages.includes("I'm spreading torches along the path."),'Periodic narration should preserve useful model content');
