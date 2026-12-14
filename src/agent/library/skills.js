@@ -1,3 +1,4 @@
+import { toolResult } from '../tool_result.js';
 import {bestFood,consumeItem} from './food.js';
 import * as mc from "../../utils/mcdata.js";
 import * as world from "./world.js";
@@ -1236,7 +1237,8 @@ export async function giveToPlayer(bot, itemType, username, num=1, options={}) {
      * @param {string} itemType, the name of the item to give.
      * @param {string} username, the username of the player to give the item to.
      * @param {number} num, the number of items to give. Defaults to 1.
-     * @returns {Promise<boolean>} true if the item was given, false otherwise.
+     * @param {object} options Set structured to return a partial tool result on unconfirmed pickup.
+     * @returns {Promise<boolean|object>} true for observed receipt, false for failure or an unconfirmed legacy call.
      * @example
      * await skills.giveToPlayer(bot, "oak_log", "player1");
      **/
@@ -1335,7 +1337,8 @@ export async function giveToPlayer(bot, itemType, username, num=1, options={}) {
     };
     let received = 0;
     const onCollect = (collector, collected) => {
-        if (collector?.username !== player.username) return; // count only the resolved recipient
+        if (collector?.username ? collector.username !== player.username :
+            collector?.id == null || collector.id !== player.id) return;
         const id = collected?.id;
         if (id == null) return;
         let count = dropped.get(id);
@@ -1375,7 +1378,9 @@ export async function giveToPlayer(bot, itemType, username, num=1, options={}) {
         log(bot, `${username} received ${received} ${itemType}.`);
         return true;
     }
-    log(bot, `${username} received ${received} of ${requested} ${itemType}; ${requested - received} still on the ground near you.`);
+    const outcome = `Tossed ${requested} ${itemType} to ${username}. Confirmed pickup of ${received}. Pickup of ${requested - received} unconfirmed. Check with the recipient before replacing items.`;
+    log(bot, outcome);
+    if (options.structured) return toolResult('partial', outcome, 'pickup_unconfirmed', { requested, received });
     return false;
 }
 

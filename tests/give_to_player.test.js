@@ -88,7 +88,7 @@ test('the bot picking its own stack back up is not counted as a gift', async () 
     bot.onToss = (bot, entity) => bot.emit('playerCollect', bot.entity, entity);
     const given = await giveToPlayer(bot, 'dirt', 'SmokeTester', 3, { collectTimeoutMs: 100, pollMs: 10 });
     assert.equal(given, false);
-    assert.match(bot.output, /SmokeTester received 0 of 3 dirt; 3 still on the ground near you\./);
+    assert.match(bot.output, /Tossed 3 dirt to SmokeTester\. Confirmed pickup of 0\. Pickup of 3 unconfirmed\./);
     assert.doesNotMatch(bot.output, /received 3 dirt/);
 });
 
@@ -97,25 +97,25 @@ test('someone else collecting the stack is not counted as a gift', async () => {
     bot.onToss = (bot, entity) => bot.emit('playerCollect', { ...player, username: 'Bystander' }, entity);
     const given = await giveToPlayer(bot, 'dirt', 'SmokeTester', 3, { collectTimeoutMs: 100, pollMs: 10 });
     assert.equal(given, false);
-    assert.match(bot.output, /received 0 of 3 dirt/);
+    assert.match(bot.output, /Confirmed pickup of 0\. Pickup of 3 unconfirmed/);
 });
 
-test('a partial pickup reports how many arrived and how many are still on the ground', async () => {
+test('a partial pickup reports how many arrived and how many are unconfirmed', async () => {
     const { bot, player } = makeBot({ stacks: [{ name: 'dirt', count: 2 }, { name: 'dirt', count: 1 }] });
     bot.onToss = (bot, entity) => {
         if (bot.tossed.length === 1) bot.emit('playerCollect', player, entity);
     };
     const given = await giveToPlayer(bot, 'dirt', 'SmokeTester', 3, { collectTimeoutMs: 100, pollMs: 10 });
     assert.equal(given, false);
-    assert.match(bot.output, /SmokeTester received 2 of 3 dirt; 1 still on the ground near you\./);
+    assert.match(bot.output, /Tossed 3 dirt to SmokeTester\. Confirmed pickup of 2\. Pickup of 1 unconfirmed\./);
 });
 
-test('a timeout returns false and says the items are on the ground, never that they were never received', async () => {
+test('a timeout returns false without claiming to know where the items are', async () => {
     const { bot } = makeBot();
     const given = await giveToPlayer(bot, 'dirt', 'SmokeTester', 3, { collectTimeoutMs: 100, pollMs: 10 });
     assert.equal(given, false);
-    assert.match(bot.output, /SmokeTester received 0 of 3 dirt; 3 still on the ground near you\./);
-    assert.doesNotMatch(bot.output, /never received/);
+    assert.match(bot.output, /Tossed 3 dirt to SmokeTester\. Confirmed pickup of 0\. Pickup of 3 unconfirmed\./);
+    assert.doesNotMatch(bot.output, /never received|still on the ground/);
 });
 
 test('a player on a pillar is measured horizontally, so a 3-block gap is still a toss, not an approach', async () => {
@@ -189,4 +189,15 @@ test('a recipient who leaves while the bot aims gets no discarded stack', async 
     bot.lookAt = async () => { delete bot.players.SmokeTester; delete bot.entities[2]; };
     assert.equal(await giveToPlayer(bot, 'dirt', 'SmokeTester', 3), false);
     assert.equal(bot.tossed.length, 0);
+});
+
+test('a lost pickup event gives the controller an uncertain outcome without suggesting a repeat toss', async () => {
+    const {bot} = makeBot();
+    const result = await giveToPlayer(bot,'dirt','SmokeTester',3,{structured:true,collectTimeoutMs:5});
+    assert.equal(result.status,'partial');
+    assert.equal(result.code,'pickup_unconfirmed');
+    assert.equal(result.received,0);
+    assert.equal(result.requested,3);
+    assert.equal(bot.tossed.length,1);
+    assert.doesNotMatch(result.text,/still on the ground/);
 });

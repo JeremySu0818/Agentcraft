@@ -198,7 +198,7 @@ export const actionsList = [
             'num': { type: 'int', description: 'The number of items to give.', domain: [1, Number.MAX_SAFE_INTEGER] }
         },
         perform: runAsAction(async (agent, player_name, item_name, num) => {
-            return await skills.giveToPlayer(agent.bot, item_name, player_name, num);
+            return await skills.giveToPlayer(agent.bot, item_name, player_name, num, {structured:true});
         })
     },
     {
