@@ -1,0 +1,27 @@
+{
+  "mindcraft-bots/mindcraft": {
+    "commit": "e1c1fc3ffa481506c2445fc639e16dba504b5920",
+    "areas": "Chat, peer sessions, dashboard and legacy profile compatibility",
+    "checks": "conversation_races, workspace, live/dashboard"
+  },
+  "mindcraft-ce/mindcraft-ce": {
+    "commit": "4b19b55299c14aaa583d39d8551725805dabfb15",
+    "areas": "Fair Play, perception, tools, prompt layout, autonomous cancellation",
+    "checks": "fairplay, perception, native_tools, context_budget, live/mission_harness"
+  },
+  "PrismarineJS/mineflayer": {
+    "commit": "34bcfd254585f6cda0da17cb4b0f88537fdc7659",
+    "areas": "Protocol, inventories, events and movement",
+    "checks": "minecraft_proxy_version, live/mining_scenarios, live/autonomous_missions"
+  },
+  "PrismarineJS/mineflayer-pathfinder": {
+    "commit": "0eb15c14c441df8a93501430ff42c2130cc11ec9",
+    "areas": "A*, partial paths, water exits, terrain changes",
+    "checks": "walk_to_coordinates, live/portal_materials, live/mining_scenarios"
+  },
+  "milkucha/cartography-service": {
+    "commit": "29c8d5d40d1e8e06922f4200c4277588968d5385",
+    "areas": "Map API, chunk ingestion, seen ledger, routing and perception",
+    "checks": "service_url, perception, live/perception_smoke"
+  }
+}
