@@ -19,6 +19,9 @@ import { asToolResult, toolResult } from '../tool_result.js';
 
 const string={type:'string'},integer={type:'integer'};
 const operations=new AsyncLocalStorage();
+const isOpen = m => Boolean(m && !['completed','cancelled'].includes(m.status));
+const confirmCompletion = functionTool('finishMission',
+    'The mission owner explicitly confirms the entire objective is satisfied. Acknowledge their confirmation in a brief report.',{report:string});
 const routingTools=[
     functionTool('assignMission','The player assigned new work. Preserve their complete message as the mission; do not summarise it here.',{}),
     functionTool('amendMission','The player changes, clarifies, or adds requirements to the current mission. Preserve the full message as a source addendum.',{}),
@@ -70,33 +73,40 @@ export class MissionRuntime {
         this.store.printActivity=true;
         if(this.store.mission?.status==='running')this.store.mission.status='active';
         this.store.journal('spawn',{state:observation(this.agent.bot)});this.store.save();
-        this.pump();this.flushInbox();
+        this.flushInbox();this.pump();
     }
     assertCurrent() {
         const operation=operations.getStore();
         if(this.closed||operation?.cancelled||(operation&&operation.generation!==this.generation))throw new Error('Mission operation cancelled');
     }
     async wait(ms) {this.assertCurrent();await this.sleep(ms);this.assertCurrent();}
-    async interrupt({pause=false,reason='world event'}={}) {
-        this.generation++;
-        this.agent.prompter?.cancelPending?.('mission');
-        this.agent.actions?.cancelResume?.();await this.agent.actions?.stop?.();
+    async interrupt({pause=false,cancel=false,reason='world event'}={}) {
+        const generation=++this.generation;
         const m=this.store?.mission;
-        if(m&&!['completed','cancelled'].includes(m.status)) {
-            if(pause)m.status='paused';m.reason=reason;m.retryAt=this.now()+1000;
-            this.store.journal(pause?'mission_paused':'mission_interrupted',{reason,state:observation(this.agent.bot)});this.store.save();
+        // Publish the transition before stop yields to idle events or another tick.
+        if(isOpen(m) && (pause || cancel || m.status==='active')) {
+            if(cancel)m.status='cancelled';
+            else if(pause)m.status='paused';
+            m.reason=reason;
+            m.retryAt=pause||cancel?0:this.now()+1000;
+            this.store.save();
+            this.store.journal(cancel?'mission_cancelled':pause?'mission_paused':'mission_interrupted',{reason,state:observation(this.agent.bot)});
         }
+        this.agent.prompter?.cancelPending?.('mission');
+        this.agent.actions?.cancelResume?.();
+        await this.agent.actions?.stop?.();
+        return generation===this.generation&&!this.closed;
     }
     summary() {
         if (!this.store?.mission) return null;
-        const {id, status, reason, plan, revision, actions, requests, createdAt, notes} = this.store.mission;
-        return {id, status, reason, plan, revision, actions, requests, createdAt, notes:notes.slice(-5)};
+        const {id, status, reason, plan, revision, actions, requests, createdAt, report, notes} = this.store.mission;
+        return {id, status, reason, plan, revision, actions, requests, createdAt, report, notes:notes.slice(-5)};
     }
     async operator(action, text) {
         if (action === 'read') return {mission:this.summary(), text:this.store.mission ? this.store.raw() : ''};
         if (action === 'assign') {
             if (typeof text !== 'string' || !text.trim()) throw new Error('empty');
-            await this.interrupt();
+            if(!await this.interrupt())return {mission:this.summary()};
             this.store.create(text, 'ADMIN');
             this.pump();
         } else {
@@ -106,12 +116,24 @@ export class MissionRuntime {
         }
         return {mission:this.summary()};
     }
-    async control(action) {
-        if(!this.store?.mission)return 'No active mission.';
-        if(action==='resume') {this.store.mission.status='active';this.store.mission.retryAt=0;this.store.mission.reason='';this.store.save();this.pump();return 'Resuming mission after checking current state.';}
-        await this.interrupt({pause:true,reason:action==='cancel'?'Player cancelled':'Player paused'});
-        if(action==='cancel'){this.store.mission.status='cancelled';this.store.save();}
-        return action==='cancel'?'Mission cancelled.':'Mission paused; say "resume" to continue.';
+    async control(action, chinese=false, routed=false) {
+        // Direct controls bypass the durable inbox. Earlier messages may still
+        // answer questions, but must never start work after a later stop.
+        if(!routed && action!=='resume' && this.store?.state.inbox.length) {
+            for(const pending of this.store.state.inbox)pending.beforeStop=true;
+            this.store.save();
+        }
+        const m=this.store?.mission;
+        if(!isOpen(m))return chinese?'目前沒有進行中的任務。':'No active mission.';
+        if(action==='resume') {
+            m.status='active';m.retryAt=0;m.reason='';
+            this.store.journal('mission_resumed');this.store.save();this.pump();
+            return chinese?'已恢復任務，會先確認目前進度。':'Resuming mission after checking current state.';
+        }
+        const cancel=action==='cancel';
+        if(!await this.interrupt({pause:!cancel,cancel,reason:cancel?'Player cancelled':'Player paused'}))return;
+        if(chinese)return cancel?'任務已取消。':'任務已暫停，進度已保留。說「繼續」可恢復，或說「取消任務」結束。';
+        return cancel?'Mission cancelled.':'Mission paused; say "resume" to continue.';
     }
     async say(source,text) {if(text?.trim())await this.agent.routeResponse(source,text.trim());}
     recordEvent(note, details={}) {
@@ -131,9 +153,10 @@ export class MissionRuntime {
     }
     handle(source,message) {
         const addressed=message.trim().replace(new RegExp(`^${this.agent.name}[,，:： ]*`,'i'),'').trim();
-        if(/^(?:stop|pause|停|停止|暫停|先停止|先停一下)[.!。！\s]*$/i.test(addressed))return this.control('pause').then(text=>this.say(source,text));
-        if(/^(?:resume|continue|繼續|繼續任務|恢復任務)[.!。！\s]*$/i.test(addressed))return this.control('resume').then(text=>this.say(source,text));
-        if(/^(?:cancel mission|取消任務|放棄任務)[.!。！\s]*$/i.test(addressed))return this.control('cancel').then(text=>this.say(source,text));
+        const chinese=/[\u3400-\u9fff]/.test(addressed);
+        if(/^(?:stop|pause|停|停止|暫停|先停止|先停一下)[.!。！\s]*$/i.test(addressed))return this.control('pause',chinese).then(text=>this.say(source,text));
+        if(/^(?:resume|continue|繼續|繼續任務|恢復任務)[.!。！\s]*$/i.test(addressed))return this.control('resume',chinese).then(text=>this.say(source,text));
+        if(/^(?:cancel mission|取消任務|放棄任務)[.!。！\s]*$/i.test(addressed))return this.control('cancel',chinese).then(text=>this.say(source,text));
         if(/^(?:允許使用MC指令|允許使用作弊指令|mission commands on)$/i.test(addressed)) {
             if(!this.store?.mission)return this.say(source,'Assign a mission before authorizing MC commands for it.');
             this.store.mission.commandsAllowed=true;this.store.journal('player_command_authorization',{source,message});this.store.save();
@@ -158,7 +181,12 @@ export class MissionRuntime {
             item.failures=(item.failures||0)+1;item.retryAt=this.now()+Math.min(60000,1000*2**Math.min(item.failures,6));
             this.store.journal('chat_error',{error:error.message,retryAt:item.retryAt});this.store.save();
             if(item.failures===1)await this.say(item.source,'Model connection temporarily failed; message saved and will retry.');
-        }).finally(()=>{this.chatBusy=false;this.pump();});return this.chat;
+        }).finally(()=>{
+            this.chatBusy=false;
+            this.flushInbox();
+            this.pump();
+        });
+        return this.chat;
     }
     languageGuidance() {
         const configured=this.agent.prompter?.profile?.language;
@@ -174,19 +202,24 @@ export class MissionRuntime {
     }
     async route(item) {
         const m=this.store.mission;
+        const generation=this.generation,revision=m?.revision;
+        const missionText=m&&!m.sourceMissing?this.store.raw():null;
+        const canConfirm=isOpen(m)&&(item.source===m.source||item.source==='ADMIN');
+        const available=canConfirm?[...routingTools,confirmCompletion]:routingTools;
         if(this.store.state.missions.some(m=>m.originMessageId===item.id))return;
         const model=this.missionModel();
         if(!this._customRequest&&model) await probeModelContextWindow(model,{profile:this.agent.prompter?.profile,settings});
-        let text,calls;
+        let text,calls,tools;
         for(let attempt=0;attempt<4;attempt++) {
             const rctx=buildRoutingContext({
-                message:item.message,source:item.source,mission:m,botObservation:observation(this.agent.bot),
+                message:item.message,source:item.source,mission:m,missionText,currentAction:this.agent.actions?.currentActionLabel,botObservation:observation(this.agent.bot),
                 languageGuidance:this.languageGuidance(),model,profile:this.agent.prompter?.profile,settings,
-                tools:routingTools,runtimeLimitTokens:this._routingContextTokens
+                tools:available,runtimeLimitTokens:this._routingContextTokens
             });
-            this.store.journal('chat_request',{source:item.source,message:item.message,prompt:rctx.prompt,tools:routingTools,excerpted:rctx.excerpted,contextBudget:rctx.modelInfo});
+            tools=rctx.completeObjective?available:routingTools;
+            this.store.journal('chat_request',{source:item.source,message:item.message,prompt:rctx.prompt,tools,excerpted:rctx.excerpted,contextBudget:rctx.modelInfo});
             try {
-                [text,calls]=await this.request([{role:'user',content:rctx.userContent}],rctx.prompt,routingTools,'conversation',{includeFreshState:rctx.includeFreshState});
+                [text,calls]=await this.request([{role:'user',content:rctx.userContent}],rctx.prompt,tools,'conversation',{includeFreshState:rctx.includeFreshState});
                 break;
             } catch(error) {
                 if(!isContextLengthError(error)||attempt>=3) throw error;
@@ -196,21 +229,35 @@ export class MissionRuntime {
             }
         }
         this.store.journal('chat_response',{source:item.source,message:item.message,text,calls});
+        if(this.closed||generation!==this.generation||this.store.mission!==m||m?.revision!==revision) {
+            this.store.journal('chat_superseded',{source:item.source,id:item.id});
+            return;
+        }
         if(calls.length!==1)throw new Error('Chat routing requires exactly one action');
-        const c=calls[0],definition=routingTools.find(t=>t.function.name===c.name);if(!definition)throw new Error('Invalid routing tool');validateArguments(definition,c.arguments);
+        const c=calls[0],definition=tools.find(t=>t.function.name===c.name);if(!definition)throw new Error('Invalid routing tool');validateArguments(definition,c.arguments);
+        if(item.beforeStop && c.name!=='answerPlayer') {
+            this.store.journal('chat_superseded',{source:item.source,id:item.id});
+            return;
+        }
         if(c.name==='answerPlayer') {await this.say(item.source,c.arguments.message);return;}
         if(c.name==='assignMission') {
-            await this.interrupt();this.store.create(item.message,item.source,item.id);await this.say(item.source,'Mission saved; starting work.');
-        }else if(c.name==='amendMission') {
-            if(!m)throw new Error('No mission to amend');
+            if(!await this.interrupt())return;
+            this.store.create(item.message,item.source,item.id);await this.say(item.source,'Mission saved; starting work.');
+        }else if(!isOpen(m)) {
+            await this.say(item.source,'No active mission.');
+        }else if(c.name==='finishMission') {
+            const report=await this.tool('finishMission',c.arguments);
             await this.interrupt();
+            await this.say(item.source,report);
+        }else if(c.name==='amendMission') {
+            if(!await this.interrupt())return;
             const marker=`## Player update ${item.id}`;
             if(!this.store.raw().includes(marker))fs.appendFileSync(path.join(this.store.root,m.file),`\n\n${marker}\n${item.message}`);
             this.store.syncEdits();await this.say(item.source,'Saved your mission update; reassessing.');
-        }else await this.say(item.source,await this.control({pauseMission:'pause',resumeMission:'resume',cancelMission:'cancel'}[c.name]));
+        }else await this.say(item.source,await this.control({pauseMission:'pause',resumeMission:'resume',cancelMission:'cancel'}[c.name],/[\u3400-\u9fff]/.test(item.message),true));
     }
     pump() {
-        if(this.running||this.closed||!this.store)return;
+        if(this.running||this.chatBusy||this.closed||!this.store)return;
         this.store.syncEdits();
         const m=this.store.mission;if(!m||m.status!=='active'||m.retryAt>this.now()||this.agent.bot.health<=0)return;
         const generation=this.generation;
@@ -270,6 +317,8 @@ export class MissionRuntime {
         if(!this._customRequest&&model) await probeModelContextWindow(model,{profile:this.agent.prompter?.profile,settings});
         // There is deliberately no step, action-count or wall-clock mission cutoff.
         while(!this.closed&&generation===this.generation) {
+            while(this.chatBusy&&!this.closed&&generation===this.generation)await this.chat;
+            if(this.closed||generation!==this.generation)return;
             const m=this.store.mission;if(!m||m.status!=='active')return;
             if(this.store.syncEdits())return;
             if(this.agent.bot.health<=0)return;
@@ -302,7 +351,8 @@ export class MissionRuntime {
                     this.store.journal('context_budget_adjusted',{role:'mission',error:error.message,learnedTokens:learned,previousEstimatedInputTokens:ctx.estimatedInputTokens});
                 }
             }
-            if(this.closed||generation!==this.generation)return;
+            while(this.chatBusy&&!this.closed&&generation===this.generation)await this.chat;
+            if(this.closed||generation!==this.generation||m.status!=='active')return;
             if(m.errors){m.reason='';m.retryAt=0;}m.errors=0;
             if(!calls.length) {
                 m.emptyReplies=(m.emptyReplies||0)+1;m.recovery={reason:'Model returned prose without an executable step. Choose a tool, send messagePlayer, call finishMission, or call needPlayer.',text:chatText(text)};
@@ -320,7 +370,7 @@ export class MissionRuntime {
                 result=asToolResult(await this.guardedTool(call.name,call.arguments,generation,catalog));
             }catch(error){result=toolResult('failed',error.message,error.code||'tool_error');}
             if(generation!==this.generation)return;
-            const state=observation(this.agent.bot),entry={at:this.now(),name:call.name,args:call.arguments,result,state};
+            const state=observation(this.agent.bot),entry={at:this.now(),revision:m.revision,name:call.name,args:call.arguments,result,state};
             m.actions++;m.recent.push(entry);m.recent=m.recent.slice(-128);this.trackFailure(entry,catalog);
             this.store.journal('tool_result',entry);this.store.save();
             if(result.status==='ok'&&call.name==='finishMission'&&result.text.trim()){
@@ -348,7 +398,7 @@ export class MissionRuntime {
         if(!isAction||entry.name==='waitForWorld')return;
         const sig=digest(JSON.stringify(entry.args)),last3=m.recent.slice(-3);
         if(last3.length===3&&last3.every(r=>
-            r.name===entry.name&&
+            r.revision===entry.revision&&r.name===entry.name&&
             digest(JSON.stringify(r.args))===sig&&
             JSON.stringify(r.state.inventory)===JSON.stringify(entry.state.inventory)&&
             JSON.stringify(r.state.position)===JSON.stringify(entry.state.position)&&

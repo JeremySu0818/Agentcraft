@@ -311,7 +311,12 @@ export class Agent {
                     this.routeResponse(source, `Command '${user_command_name}' does not exist.`);
                     return false;
                 }
-                if (user_command_name === '!stop' && this.agentSystem?.autonomy) await this.agentSystem.autonomy.control('pause');
+                const autonomy = this.agentSystem?.autonomy;
+                if (user_command_name === '!stop' && ['active','needs_input','paused'].includes(autonomy?.store?.mission?.status)) {
+                    const reply = await autonomy.control('pause');
+                    if (reply) await this.routeResponse(source, reply);
+                    return true;
+                }
                 if (['!stop', '!restart', '!clearChat'].includes(user_command_name)) this.agentSystem?.cancelTask();
                 if (user_command_name === '!stop' && !this.agentSystem) this.legacyStopGeneration++;
                 this.routeResponse(source, `*${source} used ${user_command_name.substring(1)}*`);

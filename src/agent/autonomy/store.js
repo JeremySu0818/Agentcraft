@@ -247,10 +247,13 @@ export class MissionStore {
         const raw=this.raw();if(digest(raw)===m.originalHash)return false;
         if(!raw.trim()) {m.status='needs_input';m.reason='MISSION.md is empty';this.save();return true;}
         delete m.pageSize;m.fallbackBudget=null;m.activePage=1;
+        for(const entry of m.recent)entry.revision ??= m.revision;
         m.revision++;atomic(path.join(this.root,m.id,`revision-${m.revision}.md`),raw);
-        m.originalHash=digest(raw);m.readPages=[];m.readRanges=[];m.plan=[];m.recent=[];m.failures={};m.cooldowns={};
-        m.reason='';m.retryAt=0;m.recovery=null;
-        if(m.status!=='cancelled')m.status='active';
+        m.originalHash=digest(raw);m.readPages=[];m.readRanges=[];m.plan=[];m.failures={};m.cooldowns={};
+        m.retryAt=0;m.recovery=null;
+        if(!['cancelled','paused'].includes(m.status)){
+            m.reason='';m.status='active';delete m.completedAt;delete m.report;
+        }
         this.journal('player_file_revision',{revision:m.revision,hash:m.originalHash});this.save();return true;
     }
     setPlan(steps, {partial=false, removeIds=[]}={}) {
@@ -315,6 +318,7 @@ export class MissionStore {
     finish(bot, report='') {
         if(!this.mission)throw new Error('No active mission');
         this.mission.status='completed';
+        this.mission.reason='';this.mission.retryAt=0;this.mission.recovery=null;
         this.mission.completedAt=this.now();
         this.mission.report=String(report||'').trim();
         this.save();

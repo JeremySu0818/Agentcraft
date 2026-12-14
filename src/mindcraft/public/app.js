@@ -177,6 +177,7 @@ function missionView(m) {
         }
     }
     const details = panel(controls,pairs({requests:m.requests,actions:m.actions}));
+    if (m.report) details.append(node('p','',m.report));
     if (m.reason) details.append(sub(t(m.reason)));
     details.append(button('original',async()=>{
         const {text} = await rpc('mission',current,'read');

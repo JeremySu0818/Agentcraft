@@ -61,6 +61,8 @@ export function activityLines(e,{compact=false}={}) {
         }
         case 'spawn': add('SPAWN',e.state.dimension+' ('+coordinates(e.state.position)+')');break;
         case 'mission_created': add('MISSION','Created new mission');break;
+        case 'mission_resumed': add('RESUME','Mission resumed');break;
+        case 'mission_cancelled': add('CANCEL',e.reason);break;
         case 'mission_paused': case 'mission_interrupted': add('INTERRUPT',e.reason||type);break;
         case 'mission_completed': add('MISSION','Completed');break;
         case 'plan_updated': add('PLAN','Updated ('+(e.total??0)+' steps)');break;

@@ -384,3 +384,93 @@ test('repeated approach reports and incidental stone do not hide stalled diamond
     assert.equal(store.mission.lastMiningStall.target,position);
     assert.equal(store.mission.status,'active');
 });
+
+test('owner confirmation resolves an uncertain handoff, suppresses pending work and survives restart', async t=>{
+    const {root,store,agent,replies}=setup(t);
+    store.create('挖一塊黑曜石給我','P');
+    store.mission.recent.push({name:'givePlayer',args:{num:1},result:{status:'partial',text:'Pickup unconfirmed'}});
+    const planned=Promise.withResolvers(),routing=Promise.withResolvers();
+    let context,executed=false;
+    const runtime=new MissionRuntime(agent,{store,request:async(_,prompt,tools,role)=>{
+        if(role==='mission')return planned.promise;
+        context={prompt,tools};
+        return routing.promise;
+    },execute:async()=>{executed=true;}});
+    runtime.pump();
+    await new Promise(resolve=>setImmediate(resolve));
+    const confirmation=runtime.handle('P','有了');
+    planned.resolve(['',[{name:'collectBlocks',arguments:{type:'obsidian',num:1}}]]);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.match(context.prompt,/挖一塊黑曜石給我/);
+    assert.match(context.prompt,/Pickup unconfirmed/);
+    assert.ok(context.tools.some(t=>t.function.name==='finishMission'));
+    routing.resolve(['',[{name:'finishMission',arguments:{report:'已確認收到。'}}]]);
+    await confirmation;
+    await runtime.running;
+    assert.equal(executed,false);
+    assert.deepEqual(replies,['已確認收到。']);
+    await runtime.handle('P','繼續');
+    const saved=new MissionStore(root,'test-world');
+    assert.equal(saved.mission.status,'completed');
+    assert.equal(saved.mission.revision,1);
+    assert.equal(saved.raw(),'挖一塊黑曜石給我');
+    assert.equal(runtime.summary().report,'已確認收到。');
+});
+
+test('pause is durable before stop resolves and a delayed router cannot resume it',async t=>{
+    const {store,agent,root,replies}=setup(t);
+    store.create('Build a bridge','P');
+    const stopped=Promise.withResolvers(),response=Promise.withResolvers();
+    agent.actions.stop=()=>stopped.promise;
+    const runtime=new MissionRuntime(agent,{store,request:()=>response.promise});
+    const pending=runtime.handle('P','go ahead');
+    const pause=runtime.handle('P','停');
+    assert.equal(new MissionStore(root,'test-world').mission.status,'paused');
+    response.resolve(['',[{name:'resumeMission',arguments:{}}]]);
+    await pending;
+    stopped.resolve();
+    await pause;
+    assert.equal(store.mission.status,'paused');
+    assert.match(replies[0],/已暫停.*繼續/);
+    assert.equal(runtime.running,null);
+});
+
+test('amendments preserve historical results without resuming a paused mission or giving bystanders completion authority',async t=>{
+    const {store,agent}=setup(t);
+    store.create('Build a bridge','P');
+    store.mission.recent.push({name:'placeHere',result:{status:'ok',text:'Placed first plank'}});
+    let offered;
+    const runtime=new MissionRuntime(agent,{store,request:async(_,prompt,tools)=>{
+        offered=tools.map(t=>t.function.name);
+        return ['',[{name:'amendMission',arguments:{}}]];
+    }});
+    await runtime.handle('P','停');
+    await runtime.handle('P','Use birch for the rest');
+    assert.equal(store.mission.status,'paused');
+    assert.equal(store.mission.revision,2);
+    assert.equal(store.mission.recent[0].revision,1);
+    assert.match(runtime.assembleTurnContext().userContent,/Placed first plank/);
+    runtime.request=async(_,prompt,tools)=>{
+        offered=tools.map(t=>t.function.name);
+        return ['',[{name:'answerPlayer',arguments:{message:'Paused'}}]];
+    };
+    await runtime.handle('Other','done');
+    assert.ok(!offered.includes('finishMission'));
+});
+
+test('a saved assignment retry cannot undo a later stop, even across restart',async t=>{
+    const {store,agent,root}=setup(t);
+    store.create('Existing task','P');
+    const runtime=new MissionRuntime(agent,{store,request:async()=>{throw new Error('offline');}});
+    runtime.pump=()=>{};
+    await runtime.handle('P','Replace this task');
+    assert.equal(store.state.inbox.length,1);
+    await runtime.handle('P','停');
+    const saved=new MissionStore(root,'test-world');
+    const retry=new MissionRuntime(agent,{store:saved,now:()=>Date.now()+60000,
+        request:async()=>['',[{name:'assignMission',arguments:{}}]]});
+    await retry.flushInbox();
+    assert.equal(saved.state.inbox.length,0);
+    assert.equal(saved.raw(),'Existing task');
+    assert.equal(saved.mission.status,'paused');
+});
