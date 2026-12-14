@@ -1,42 +1,29 @@
----
-hide:
-  - navigation
----
+# Troubleshooting Agentcraft
 
-<h1 align="center">Common Issues</h1>
+Run `agentcraft doctor` with the same account and workspace you use for `agentcraft start`. The doctor checks the game server and sends a short model request for each profile. Use `--offline` to omit those network checks.
 
-- `Error: connect ECONNREFUSED`: Minecraft refused to connect with mindcraft program. Most likely due to:
-  - you have not opened your game to LAN in game settings
-  - your LAN port is incorrect, make sure the one you enter in game is the same as specified in `settings.js`
-  - you have the wrong version of minecraft, make sure your MC version is the same as specified in `settings.js`
+## The CLI and browser show different bots
 
-- `ERR_MODULE_NOT_FOUND`: You are missing an npm package. Run `npm install`.
+Check the workspace path printed by the doctor. A command's `--home` takes priority over `AGENTCRAFT_HOME`, which defaults to `~/.agentcraft`. In Docker, run the command in the service with the same volume mounted at `/data`. Check the port of the dashboard you opened. After changing a port or Web enablement, restart the supervisor. After an edit conflict, reload and apply the intended changes again. Keep one supervisor per workspace.
 
-- Many issues are caused by out-of-date node modules or patches, especially after updates. Run `npm run reinstall` to clean `node_modules` and reinstall the locked dependency tree.
+## Minecraft refuses the connection
 
-- **`npm install` fails with Python or C++ build errors**: This typically happens when building native modules like `gl`. Common solutions:
-  - **Python not found** (macOS/Linux): If you see `python: command not found`, create a symlink: `sudo ln -s $(which python3) /usr/local/bin/python`
-  - **C++20 errors or Node version issues**: Make sure you are using the supported Node 22 LTS release. You can switch versions with:
-    ```bash
-    nvm install 22
-    nvm use 22
-    npm run reinstall
-    ```
+Open the world to LAN or start the Java server, then test the host, port and game version under **Minecraft server**. A LAN port may change each time the world reopens. From a container, use an address reachable from the container, such as the Compose service name. For a Microsoft login, follow the device sign-in instructions in the terminal. Check server permissions and the allowlist. A successful status ping alone cannot confirm admission to the game.
 
-- `My brain disconnected, try again`: Something is wrong with the LLM api. You may have the wrong API key, exceeded your rate limits, or other. Check the program outputs for more details.
-  
-- `I'm stuck!` or other issues with constantly getting stuck:
-  - Mineflayer's pathfinder is imperfect. We have improved upon it with patches, but these might not have been applied properly. Make sure your code is up to date with the repository and run `npm run reinstall`.
-  - The bot will still get stuck occasionally, but not constantly.
-    
-- `Why I added the api key but still prompted that the key can't be found?`
-  - Possible reason 1: Did not modify keys.example.json to keys.json.
-  - Possible reason 2: If you use vscode to edit, you need to `ctrl+s` to save the file for the changes to take effect.
-  - Possible reason 3: Not setting the code path correctly in setting.js, use andy.js by default. 
+## No models appear, or a key is missing
 
-<h1 align="center">Common Questions</h1>
-- Mod Support? Mindcraft only supports client-side mods like optifine and sodium, though they can be tricky to set up. Mods that change minecraft game mechanics are not supported.
-  
-- Texture Packs? Apparently these cause issues and refuse to connect. Not sure why
-  
-- Baritone? Baritone is a mod that is completely different from mineflayer. There is currently no easy way to integrate the two programs.
+Use **Model providers** to test discovery. Supply the server root for Ollama and the API base for an OpenAI-compatible server, often ending in `/v1`. If listing is unavailable, enter the exact model ID in the bot editor and test the selection. Confirm the service supports the chosen tool and image options. For CPU inference, increase the timeout in Setup.
+
+Changing an endpoint or its provider type requires a matching credential. Rerun Setup to replace the key or configure the environment variable for the provider. Pass that variable to the running service too. Keep credentials, account caches and control tokens private.
+
+## Vision does not start
+
+Check the profile's image and tool capabilities, the native vision setting, and Fair Play. Use `agentcraft doctor --install-browser` to install Chromium. Consult the [26.3 vision guide](../VISION-26.3.md) for the matching client assets. Ensure the workspace cache is writable.
+
+## A mission stopped making progress
+
+Check **Missions** for a pause, an input request or a recorded blocker. Review **World** for tools, food, hazards and unloaded terrain, then check **Logs** for connection or provider errors. Restore a lost connection or provide missing information before resuming. Preserve the mission directory for recovery. Never delete lock files while workers are running.
+
+## A dependency is missing
+
+For an archive install, verify its checksum and reinstall the release using [the installation instructions](../README.md). For source checkouts use Node 24 and run `npm ci --ignore-scripts` followed by `npm run build` to prepare the exact patched dependencies. Do not copy node_modules from an older revision.

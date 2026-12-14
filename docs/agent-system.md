@@ -1,6 +1,6 @@
 # Agent system
 
-This branch integrates the earlier agent-system work with current `develop`.
+Agentcraft supports both managed bot profiles and explicit legacy profiles.
 Native function calling defaults to **on**. Brain/Task/RP, decision endpoints and
 per-task model selection remain optional. Existing text commands, profiles,
 vision, embeddings, Docker and MindServer remain available. ACP is deferred;
@@ -8,7 +8,7 @@ the experimental retrieval-augmented memory code has been removed.
 
 ## Native tools and prompts
 
-Global settings are in `settings.js`; individual profile values override them.
+Use `agentcraft setup` or the dashboard to configure managed bots. Advanced settings can be passed to `agentcraft setup --config FILE` under `settings`. The profile examples below use explicit legacy profiles.
 Set `use_function_calling: false` explicitly for the legacy text-command agent.
 Player-entered `!commands(...)` work in either mode.
 
@@ -150,7 +150,7 @@ checks and evidence-based subjective goal checks, independent of Task routing.
 ```
 
 Keys come from `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY` in
-`keys.json`/environment. Optional `model`, `url`, `api_key: "env:MY_KEY"` and
+the legacy key file selected by AGENTCRAFT_KEYS_FILE or the environment. Optional `model`, `url`, `api_key: "env:MY_KEY"` and
 `pricing` override defaults. Uncertainty, refusals, malformed answers, missing
 keys, timeouts and outages fall back to ordinary Brain/Task behavior. Explicit
 stops bypass decisions. Decisions cannot override inventory checks. Confirm
