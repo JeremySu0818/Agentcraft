@@ -4,7 +4,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Agent } from '../src/agent/agent.js';
-import { serverProxy } from '../src/agent/mindserver_proxy.js';
 import { setSettings } from '../src/agent/settings.js';
 import { keepChatPiecesPlain } from '../src/utils/text.js';
 
@@ -59,9 +58,9 @@ test('a slash-led line remains chat, and ordinary short chat is unchanged', () =
 
 test('openChat never sends a command out of a long reply', async t => {
     setSettings({ only_chat_with: [], chat_ingame: true, speak: false, language: 'en' });
-    t.mock.method(serverProxy, 'getSocket', () => ({ emit() {} }));
+    const output = t.mock.fn();
     const sent = [];
-    const agent = new Agent();
+    const agent = new Agent({output});
     agent.name = 'Andy';
     agent.bot = {
         supportFeature: () => false,
@@ -70,6 +69,7 @@ test('openChat never sends a command out of a long reply', async t => {
     await agent.openChat('Sure, here is the plan. ' + 'g'.repeat(232) + '/give @s diamond_block 64');
     await agent.openChat('Sure, here is the plan. ' + 'g'.repeat(232) + ' /op Steve');
     await agent.openChat('/say hello');
+    assert.equal(output.mock.callCount(), 3);
     assert.ok(sent.length >= 5, 'the long replies go in pieces');
     assert.match(sent.at(-1), /^∕say hello/);
     assert.deepEqual(sent.filter(piece => piece.trimStart().startsWith('/')), []);

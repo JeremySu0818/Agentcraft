@@ -1,9 +1,8 @@
 import * as world from '../library/world.js';
 import * as mc from '../../utils/mcdata.js';
-import { getCommandDocs } from './index.js';
-import convoManager from '../conversation.js';
+
 import { checkLevelBlueprint, checkBlueprint } from '../tasks/construction_tasks.js';
-import { load } from 'cheerio';
+import {articleText} from '../../utils/page_text.js';
 
 const pad = (str) => {
     return '\n' + str + '\n';
@@ -53,7 +52,7 @@ export const queryList = [
 
 
             let players = world.getNearbyPlayerNames(bot);
-            let bots = convoManager.getInGameAgents().filter(b => b !== agent.name);
+            let bots = (agent.conversations?.getInGameAgents() ?? []).filter(b => b !== agent.name);
             players = players.filter(p => !bots.includes(p));
 
             res += '\n- Nearby Human Players: ' + (players.length > 0 ? players.join(', ') : 'None.');
@@ -151,7 +150,7 @@ export const queryList = [
             let bot = agent.bot;
             let res = 'NEARBY_ENTITIES';
             let players = world.getNearbyPlayerNames(bot);
-            let bots = convoManager.getInGameAgents().filter(b => b !== agent.name);
+            let bots = (agent.conversations?.getInGameAgents() ?? []).filter(b => b !== agent.name);
             players = players.filter(p => !bots.includes(p));
 
             for (const player of players) {
@@ -322,26 +321,11 @@ export const queryList = [
                   return `${query} was not found on the Minecraft Wiki. Try adjusting your search term.`;
                 }
                 const html = await response.text();
-                const $ = load(html);
-            
-                const parserOutput = $("div.mw-parser-output");
-                
-                parserOutput.find("table.navbox").remove();
-
-                const divContent = parserOutput.text();
-            
-                return divContent.trim();
+                return articleText(html,true);
               } catch (error) {
                 console.error("Error fetching or parsing HTML:", error);
                 return `The following error occurred: ${error}`
               }
-        }
-    },
-    {
-        name: '!help',
-        description: 'Lists all available commands and their descriptions.',
-        perform: async function (agent) {
-            return getCommandDocs(agent);
         }
     },
 ];

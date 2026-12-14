@@ -1,19 +1,19 @@
+import {enableAutoEating} from './library/food.js';
 import { History } from './history.js';
 import { Coder } from './coder.js';
 import { VisionInterpreter } from './vision/vision_interpreter.js';
 import { Prompter } from '../models/prompter.js';
 import { initModes } from './modes.js';
 import { initBot } from '../utils/mcdata.js';
-import { containsCommand, commandExists, executeCommand, truncCommandMessage, isAction, blacklistCommands } from './commands/index.js';
+import { containsCommand, commandExists, executeCommand, truncCommandMessage, isAction } from './commands/index.js';
 import { ActionManager } from './action_manager.js';
 import { NPCContoller } from './npc/controller.js';
 import { MemoryBank } from './memory_bank.js';
 import { SelfPrompter } from './self_prompter.js';
-import convoManager from './conversation.js';
+import { ConversationManager } from './conversation.js';
 import { handleTranslation, handleEnglishTranslation } from '../utils/translator.js';
 import { keepChatPiecesPlain } from '../utils/text.js';
 import { addBrowserViewer } from './vision/browser_viewer.js';
-import { serverProxy, sendOutputToServer } from './mindserver_proxy.js';
 import settings from './settings.js';
 import { Task } from './tasks/tasks.js';
 import { speak } from './speak.js';
@@ -22,6 +22,7 @@ import { DecisionService } from './decisions.js';
 import { log, validateNameFormat, handleDisconnection } from './connection_handler.js';
 import { pushPositionIfMoved } from './topography/service.js';
 import { Feed } from './topography/feed.js';
+import { installFairPlay } from './fairplay/install.js';
 
 /** The chat command that applies a profile's skin, or null when the profile doesn't set one. */
 export function skinCommand(profile) {
@@ -29,7 +30,12 @@ export function skinCommand(profile) {
 }
 
 export class Agent {
+    constructor(control) {
+        this.control = control;
+    }
+
     legacyStopGeneration = 0;
+    conversations = new ConversationManager(this);
     // Where Cartography's map feed takes its chunks from (the `source` option in topography/feed.js).
     // Set before start(); null keeps the default, the columns the server has sent the bot.
     feedSource = null;
@@ -50,7 +56,7 @@ export class Agent {
         // connection_handler now ensures the message has [LoginGuard] prefix
         const nameCheck = validateNameFormat(this.name);
         if (!nameCheck.success) {
-            log(this.name, nameCheck.msg);
+            log(this.control, nameCheck.msg);
             process.exit(1);
             return;
         }
@@ -61,7 +67,6 @@ export class Agent {
         this.memory_bank = new MemoryBank();
         this.self_prompter = new SelfPrompter(this);
         this.decisions = new DecisionService(this, this.prompter.profile.decisions ?? settings.decisions);
-        convoManager.initAgent(this);
         if (this.prompter.use_tools) this.agentSystem = new AgentSystem(this);
         await this.prompter.initExamples();
 
@@ -78,7 +83,7 @@ export class Agent {
         }
         this.task = new Task(this, settings.task, taskStart);
         this.blocked_actions = settings.blocked_actions.concat(this.task.blocked_actions || []);
-        blacklistCommands(this.blocked_actions);
+
 
         console.log(this.name, 'logging into minecraft...');
         this.bot = initBot(this.name);
@@ -95,7 +100,7 @@ export class Agent {
 
             // Log and Analyze
             // handleDisconnection handles logging to console and server
-            const { type } = handleDisconnection(this.name, reason);
+            const { type } = handleDisconnection(this.control, reason);
      
             process.exit(1);
         };
@@ -107,15 +112,18 @@ export class Agent {
             if (String(err).includes('Duplicate') || String(err).includes('ECONNREFUSED')) {
                  onDisconnect('Error', err);
             } else {
-                 log(this.name, `[LoginGuard] Connection Error: ${String(err)}`);
+                 log(this.control, `[LoginGuard] Connection Error: ${String(err)}`);
             }
         });
 
         initModes(this);
+        // Fair play (off unless settings.fair_play says otherwise): on spawn, every world search answers
+        // only from what the bot can see.
+        installFairPlay(this);
 
         this.bot.on('login', () => {
             console.log(this.name, 'logged in!');
-            serverProxy.login();
+
             
             // Set skin for profile, requires Fabric Tailor. (https://modrinth.com/mod/fabrictailor)
             // With no skin configured nothing is sent: "/skin clear" is an unknown command on every
@@ -126,13 +134,13 @@ export class Agent {
 		const spawnTimeoutDuration = settings.spawn_timeout;
         const spawnTimeout = setTimeout(() => {
             const msg = `Bot has not spawned after ${spawnTimeoutDuration} seconds. Exiting.`;
-            log(this.name, msg);
+            log(this.control, msg);
             process.exit(1);
         }, spawnTimeoutDuration * 1000);
         this.bot.once('spawn', async () => {
             try {
                 clearTimeout(spawnTimeout);
-                addBrowserViewer(this.bot, count_id);
+                await addBrowserViewer(this.bot, count_id);
                 console.log('Initializing vision intepreter...');
                 this.vision_interpreter = new VisionInterpreter(this, settings.allow_vision);
 
@@ -142,8 +150,9 @@ export class Agent {
                 console.log(`${this.name} spawned.`);
                 this.clearBotLogs();
               
-                this._setupEventHandlers(save_data, init_message);
+                await this._setupEventHandlers(save_data, init_message);
                 this.startEvents();
+                this.control.login();
               
                 if (!load_mem) {
                     if (settings.task) {
@@ -162,13 +171,14 @@ export class Agent {
 
             } catch (error) {
                 console.error('Error in spawn event:', error);
-                process.exit(0);
+                process.exit(1);
             }
         });
     }
 
     async _setupEventHandlers(save_data, init_message) {
         this.agentSystem?.onSpawn();
+        if (this.agentSystem?.autonomyFailed) throw new Error('Mission initialization failed. Original files preserved.');
         const ignore_messages = [
             "Set own game mode to",
             "Set the time to",
@@ -189,7 +199,7 @@ export class Agent {
 
                 console.log(this.name, 'received message from', username, ':', message);
 
-                if (convoManager.isOtherAgent(username)) {
+                if (this.conversations.isOtherAgent(username)) {
                     console.warn('received whisper from other bot??')
                 }
                 else {
@@ -207,18 +217,12 @@ export class Agent {
         this.bot.on('whisper', respondFunc);
         
         this.bot.on('chat', (username, message) => {
-            if (serverProxy.getNumOtherAgents() > 0) return;
+            if (this.control.getNumOtherAgents() > 0) return;
             // only respond to open chat messages when there are no other agents
             respondFunc(username, message);
         });
 
-        // Set up auto-eat
-        this.bot.autoEat.setOpts({
-            priority: 'foodPoints',
-            minHunger: 14,
-            bannedFood: ["rotten_flesh", "spider_eye", "poisonous_potato", "pufferfish", "chicken"]
-        });
-        this.bot.autoEat.enableAuto();
+        enableAutoEating(this.bot);
 
         if (save_data?.self_prompt && !this.agentSystem?.autonomy) {
             if (init_message) {
@@ -228,19 +232,19 @@ export class Agent {
         }
         if (save_data?.last_sender) {
             this.last_sender = save_data.last_sender;
-            if (convoManager.otherAgentInGame(this.last_sender)) {
+            if (this.conversations.otherAgentInGame(this.last_sender)) {
                 const msg_package = {
                     message: `You have restarted and this message is auto-generated. Continue the conversation with me.`,
                     start: true
                 };
-                convoManager.receiveFromBot(this.last_sender, msg_package);
+                this.conversations.receiveFromBot(this.last_sender, msg_package);
             }
         }
         else if (init_message) {
             await this.handleMessage('system', init_message, 2);
         }
         else {
-            this.openChat("Hello world! I am "+this.name);
+            await this.openChat("Hello world! I am "+this.name);
         }
     }
 
@@ -278,7 +282,7 @@ export class Agent {
         if (this.self_prompter.isActive()) {
             this.self_prompter.stop(false);
         }
-        convoManager.endAllConversations();
+        this.conversations.endAllConversations();
     }
 
     async handleMessage(source, message, max_responses=null) {
@@ -298,12 +302,12 @@ export class Agent {
         }
 
         const self_prompt = source === 'system' || source === this.name;
-        const from_other_bot = convoManager.isOtherAgent(source);
+        const from_other_bot = this.conversations.isOtherAgent(source);
 
         if (!self_prompt && !from_other_bot) { // from user, check for forced commands
             const user_command_name = containsCommand(message);
             if (user_command_name) {
-                if (!commandExists(user_command_name)) {
+                if (!commandExists(user_command_name, this)) {
                     this.routeResponse(source, `Command '${user_command_name}' does not exist.`);
                     return false;
                 }
@@ -331,7 +335,7 @@ export class Agent {
         console.log('received message from', source, ':', message);
 
         const checkInterrupt = () => legacyStopGeneration !== this.legacyStopGeneration ||
-            this.self_prompter.shouldInterrupt(self_prompt) || this.shut_up || convoManager.responseScheduledFor(source);
+            this.self_prompter.shouldInterrupt(self_prompt) || this.shut_up || this.conversations.responseScheduledFor(source);
         
         let behavior_log = this.bot.modes.flushBehaviorLog().trim();
         if (behavior_log.length > 0) {
@@ -371,7 +375,7 @@ export class Agent {
                 res = truncCommandMessage(res); // everything after the command is ignored
                 this.history.add(this.name, res);
                 
-                if (!commandExists(command_name)) {
+                if (!commandExists(command_name, this)) {
                     this.history.add('system', `Command ${command_name} does not exist.`);
                     console.warn('Agent hallucinated command:', command_name)
                     continue;
@@ -431,9 +435,9 @@ export class Agent {
             to_player = this.last_sender;
         }
 
-        if (convoManager.isOtherAgent(to_player) && convoManager.inConversation(to_player)) {
+        if (this.conversations.isOtherAgent(to_player) && this.conversations.inConversation(to_player)) {
             // if we're in an ongoing conversation with the other bot, send the response to it
-            convoManager.sendToBot(to_player, message);
+            this.conversations.sendToBot(to_player, message);
         }
         else {
             // otherwise, use open chat
@@ -468,8 +472,8 @@ export class Agent {
                 speak(to_translate, this.prompter.profile.speak_model);
             }
             if (settings.chat_ingame) {this.bot.chat(message);}
-            sendOutputToServer(this.name, message);
         }
+        this.control?.output(message);
     }
 
     startEvents() {
@@ -502,7 +506,7 @@ export class Agent {
         // Use connection handler for runtime disconnects
         this.bot.on('end', (reason) => {
             if (!this._disconnectHandled) {
-                const { msg } = handleDisconnection(this.name, reason);
+                const { msg } = handleDisconnection(this.control, reason);
                 this.cleanKill(msg);
             }
         });
@@ -517,7 +521,7 @@ export class Agent {
         });
         this.bot.on('kicked', (reason) => {
             if (!this._disconnectHandled) {
-                const { msg } = handleDisconnection(this.name, reason);
+                const { msg } = handleDisconnection(this.control, reason);
                 this.cleanKill(msg);
             }
         });
@@ -616,6 +620,6 @@ export class Agent {
     }
 
     killAll() {
-        serverProxy.shutdown();
+        this.control.shutdown();
     }
 }

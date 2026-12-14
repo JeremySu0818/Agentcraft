@@ -1,6 +1,6 @@
 import * as skills from '../library/skills.js';
+import * as world from '../library/world.js';
 import settings from '../settings.js';
-import convoManager from '../conversation.js';
 import { routeOrNull } from '../library/route_travel.js';
 
 
@@ -325,7 +325,7 @@ export const actionsList = [
         description: 'Attack a specific player until they die or run away. Remember this is just a game and does not cause real life harm.',
         params: {'player_name': { type: 'string', description: 'The name of the player to attack.'}},
         perform: runAsAction(async (agent, player_name) => {
-            let player = agent.bot.players[player_name]?.entity;
+            let player = world.getPlayerEntity(agent.bot, player_name);
             if (!player) {
                 skills.log(agent.bot, `Could not find player ${player_name}.`);
                 return false;
@@ -372,7 +372,7 @@ export const actionsList = [
             'selfPrompt': { type: 'string', description: 'The goal prompt.' },
         },
         perform: async function (agent, prompt) {
-            if (convoManager.inConversation()) {
+            if (agent.conversations?.inConversation()) {
                 agent.self_prompter.setPromptPaused(prompt);
             }
             else {
@@ -416,13 +416,13 @@ export const actionsList = [
             'message': { type: 'string', description: 'The message to send.' },
         },
         perform: async function (agent, player_name, message) {
-            if (!convoManager.isOtherAgent(player_name))
+            if (!agent.conversations?.isOtherAgent(player_name))
                 return player_name + ' is not a bot, cannot start conversation.';
-            if (convoManager.inConversation() && !convoManager.inConversation(player_name)) 
-                convoManager.forceEndCurrentConversation();
-            else if (convoManager.inConversation(player_name))
+            if (agent.conversations?.inConversation() && !agent.conversations?.inConversation(player_name))
+                agent.conversations?.forceEndCurrentConversation();
+            else if (agent.conversations?.inConversation(player_name))
                 agent.history.add('system', 'You are already in conversation with ' + player_name + '. Don\'t use this command to talk to them.');
-            convoManager.startConversation(player_name, message);
+            agent.conversations?.startConversation(player_name, message);
         }
     },
     {
@@ -432,9 +432,9 @@ export const actionsList = [
             'player_name': { type: 'string', description: 'The name of the player to end the conversation with.' }
         },
         perform: async function (agent, player_name) {
-            if (!convoManager.inConversation(player_name))
+            if (!agent.conversations?.inConversation(player_name))
                 return `Not in conversation with ${player_name}.`;
-            convoManager.endConversation(player_name);
+            agent.conversations?.endConversation(player_name);
             return `Converstaion with ${player_name} ended.`;
         }
     },

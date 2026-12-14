@@ -1,3 +1,4 @@
+import { botPath } from '../config/paths.js';
 import { writeFile, mkdirSync } from 'fs';
 import { readFile } from 'fs/promises';
 import path from 'path';
@@ -14,11 +15,11 @@ export class Coder {
     constructor(agent) {
         this.agent = agent;
         this.file_counter = 0;
-        this.fp = '/bots/'+agent.name+'/action-code/';
+        this.fp = botPath(agent.name, 'action-code') + path.sep;
         this.code_template = '';
         this.code_lint_template = '';
         this.ready = null;
-        mkdirSync('.' + this.fp, { recursive: true });
+        mkdirSync(this.fp, { recursive: true });
     }
 
     async _loadTemplates() {
@@ -132,7 +133,7 @@ export class Coder {
             return result;
         }
 
-        const eslint = new ESLint();
+        const eslint = new ESLint({overrideConfigFile: path.join(__dirname, '../../eslint.config.js')});
         const results = await eslint.lintText(code);
         const codeLines = code.split('\n');
         const exceptions = results.map(r => r.messages).flat();
@@ -174,7 +175,7 @@ export class Coder {
         let filename = this.file_counter + '.js';
         this.file_counter++;
         
-        let write_result = await this._writeFilePromise('.' + this.fp + filename, src);
+        let write_result = await this._writeFilePromise(this.fp + filename, src);
         const compartment = makeCompartment({
             skills,
             log: skills.log,

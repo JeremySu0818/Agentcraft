@@ -1,23 +1,17 @@
 import { io } from 'socket.io-client';
-import { setSettings } from './settings.js';
-import rootSettings from '../../settings.js';
 import { mindServerClientUrl } from '../mindcraft/security.js';
 
 // agent's individual connection to the mindserver
 // connect to the configured local MindServer address
 
-class MindServerProxy {
+export class MindServerProxy {
     constructor() {
-        if (MindServerProxy.instance) {
-            return MindServerProxy.instance;
-        }
-
         this.socket = null;
         this.connected = false;
         this.agents = [];
         this.convoManager = null;
         this.getFullState = null;
-        MindServerProxy.instance = this;
+
     }
 
     async connect(name, port) {
@@ -56,24 +50,19 @@ class MindServerProxy {
             });
         });
 
-        setSettings(response.settings);
-        Object.assign(rootSettings, response.settings);
+        return response.settings;
+    }
 
-        // conversation.js and full_state.js pull in commands/skills/mcdata. Delay
-        // both import chains until after the settings handshake has populated
-        // the child-process settings objects.
-        const [{ default: convoManager }, { getFullState }] = await Promise.all([
-            import('./conversation.js'),
-            import('./library/full_state.js'),
-        ]);
-        this.convoManager = convoManager;
+    attach(agent, getFullState) {
+        this.agent = agent;
+        this.convoManager = agent.conversations;
         this.getFullState = getFullState;
 
         this._registerSocketHandlers();
         this.connected = true;
-        console.log(name, 'connected to MindServer');
+        console.log(this.name, 'connected to MindServer');
 
-        this.socket.emit('connect-agent-process', name);
+        this.socket.emit('connect-agent-process', this.name);
     }
 
     _registerSocketHandlers() {
@@ -90,7 +79,7 @@ class MindServerProxy {
         });
 
         this.socket.on('chat-message', (agentName, json) => {
-            this.convoManager.receiveFromBot(agentName, json);
+            this.convoManager.receiveFromBot(agentName, json).catch(error => console.error(error));
         });
 
         this.socket.on('agents-status', (agents) => {
@@ -102,14 +91,17 @@ class MindServerProxy {
             }
         });
 
-        this.socket.on('restart-agent', (agentName) => {
-            console.log(`Restarting agent: ${agentName}`);
-            this.agent?.cleanKill();
+        this.socket.on('mission', async (action, text, reply) => {
+            try {
+                const runtime = this.agent.agentSystem?.autonomy;
+                if (!runtime?.store) throw new Error('noMission');
+                reply(await runtime.operator(action, text));
+            } catch (error) { reply({error:error.message}); }
         });
 
         this.socket.on('send-message', (data) => {
             try {
-                this.agent?.respondFunc(data.from, data.message);
+                this.agent.handleMessage('ADMIN', data.message).catch(error => console.error(error.message));
             } catch (error) {
                 console.error('Error: ', JSON.stringify(error, Object.getOwnPropertyNames(error)));
             }
@@ -130,9 +122,6 @@ class MindServerProxy {
         });
     }
 
-    setAgent(agent) {
-        this.agent = agent;
-    }
 
     getAgents() {
         return this.agents;
@@ -150,20 +139,11 @@ class MindServerProxy {
         this.socket.emit('finish-task', this.name);
     }
 
-    getSocket() {
-        return this.socket;
+    sendChat(target, envelope) {
+        this.socket.emit('chat-message', target, envelope);
     }
-}
 
-// Create and export a singleton instance
-export const serverProxy = new MindServerProxy();
-
-// for chatting with other bots
-export function sendBotChatToServer(agentName, json) {
-    serverProxy.getSocket().emit('chat-message', agentName, json);
-}
-
-// for sending general output to server for display
-export function sendOutputToServer(agentName, message) {
-    serverProxy.getSocket().emit('bot-output', agentName, message);
+    output(message) {
+        this.socket.emit('bot-output', this.name, message);
+    }
 }

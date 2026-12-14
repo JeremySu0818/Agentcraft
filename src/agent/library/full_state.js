@@ -7,7 +7,6 @@ import {
     getBlockAtPosition,
     getFirstBlockAboveHead
 } from "./world.js";
-import convoManager from '../conversation.js';
 import { narrationConfig } from '../narration.js';
 
 export function getFullState(agent) {
@@ -28,12 +27,12 @@ export function getFullState(agent) {
     if (bot.time.timeOfDay < 6000) timeLabel = 'Morning';
     else if (bot.time.timeOfDay < 12000) timeLabel = 'Afternoon';
 
-    const below = getBlockAtPosition(bot, 0, -1, 0).name;
-    const legs = getBlockAtPosition(bot, 0, 0, 0).name;
-    const head = getBlockAtPosition(bot, 0, 1, 0).name;
+    const below = getBlockAtPosition(bot, 0, -1, 0)?.name ?? 'unknown';
+    const legs = getBlockAtPosition(bot, 0, 0, 0)?.name ?? 'unknown';
+    const head = getBlockAtPosition(bot, 0, 1, 0)?.name ?? 'unknown';
 
     let players = getNearbyPlayerNames(bot);
-    let bots = convoManager.getInGameAgents().filter(b => b !== agent.name);
+    let bots = (agent.conversations?.getInGameAgents() ?? []).filter(b => b !== agent.name);
     players = players.filter(p => !bots.includes(p));
 
     const helmet = bot.inventory.slots[5];
@@ -44,12 +43,12 @@ export function getFullState(agent) {
     // A native loop stays busy between physical actions. Show thinking separately
     // so the dashboard agrees with the activity used by automatic behaviors.
     let activity;
-    if (!agent.isIdle()) {
+    if (!agent.isIdle() || agent.agentSystem?.autonomy?.running) {
         activity = agent.actions.executing
             ? {current:agent.actions.currentActionLabel || 'Acting',kind:'acting'}
             : {current:'Thinking',kind:'thinking'};
-    } else if (convoManager.inConversation()) {
-        const who = convoManager.activeConversation?.name;
+    } else if (agent.conversations?.inConversation()) {
+        const who = agent.conversations?.activeConversation?.name;
         activity = { current: who ? `Chatting with ${who}` : 'Chatting', kind: 'chatting' };
     } else if (agent.self_prompter.isStopped()) {
         activity = { current: 'Stopped', kind: 'stopped' };   // self-prompter OFF: won't act on its own
@@ -63,6 +62,11 @@ export function getFullState(agent) {
 
     const state = {
         name: agent.name,
+        mission: agent.agentSystem?.autonomy?.summary() ?? null,
+        autonomous: !!agent.agentSystem?.autonomy?.store,
+        fairPlay: agent.fairPlay?.policy.mode ?? 'off',
+        cartography: !!agent.feed?.enabled?.(),
+        model: agent.prompter.chat_model?.model_name,
         agentSystem: {
             nativeTools: agent.prompter.use_tools,
             brainEnabled: agent.prompter.use_brain,

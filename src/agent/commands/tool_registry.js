@@ -1,6 +1,6 @@
 // Native tool calls share develop's commands, validation rules and action manager.
-import { getCommands, isAction, isCommandHidden, commandUnavailableMessage } from './index.js';
-import { getBlockId, getItemId, normalizeMinecraftName } from '../../utils/mcdata.js';
+import { commandValue, enabled, getCommands, isAction, isCommandHidden, commandUnavailableMessage } from './index.js';
+import { validateArguments } from '../agents/structured.js';
 import settings from '../settings.js';
 import PlaceBlockAt from './tools/placeBlockAt.js';
 import ExecuteCode from './tools/executeCode.js';
@@ -15,16 +15,7 @@ import { visionSettings } from '../vision/vision_settings.js';
 
 const extras = [new PlaceBlockAt(), new ExecuteCode(), new GenerateAugment(), new SearchSkills()];
 const buildingExtras = [new StatefulPlaceBlockAt(), new WalkToCoordinates(), inspectBlock, inspectBlocks, inspectBuilding, ...extras.slice(1)];
-const codeTools = new Set(['newAction', 'executeCode', 'generateAugment']);
-const unblockable = new Set(['stop', 'stats', 'inventory', 'goal']);
 const types = { int: 'integer', float: 'number', BlockName: 'string', ItemName: 'string', BlockOrItemName: 'string' };
-
-function enabled(agent, name) {
-    if (codeTools.has(name) && !settings.allow_insecure_coding) return false;
-    if (['observeFrom','walkToCoordinates'].includes(name) && (agent?.blocked_actions || settings.blocked_actions || []).some(blocked => blocked.replace(/^!/, '') === 'goToCoordinates')) return false;
-    return unblockable.has(name) || !(agent?.blocked_actions || settings.blocked_actions || [])
-        .some(blocked => blocked.replace(/^!/, '') === name);
-}
 
 function availableTools(agent) {
     const tools = new Map();
@@ -32,7 +23,9 @@ function availableTools(agent) {
     const selectedExtras = buildingTools ? buildingExtras : extras;
     for (const command of getCommands()) {
         const name = command.name.slice(1);
-        if ((nativeVision && ['lookAtPlayer','lookAtPosition'].includes(name)) || !enabled(agent, name) || isCommandHidden(agent, name)) continue;
+        // Native observation replaces the legacy look tools only while its camera works.
+        const nativeCamera = nativeVision && !agent?.vision_interpreter?.cameraError;
+        if ((nativeCamera && ['lookAtPlayer','lookAtPosition'].includes(name)) || !enabled(agent, name) || isCommandHidden(agent, name)) continue;
         const properties = Object.fromEntries(Object.entries(command.params || {}).map(([key, param]) => [key, {
             type: types[param.type] || param.type, description: param.description,
         }]));
@@ -61,55 +54,62 @@ function availableTools(agent) {
     return tools;
 }
 
+// A turn uses the same selection for prompting, grants, dispatch and action
+// tracking. Rebuild on the next turn to pick up augments and camera changes.
+export class ToolCatalog {
+    constructor(agent, {extensions = [], hidden = new Set(), executeGame} = {}) {
+        this.agent = agent;
+        this.tools = new Map();
+        this.executeGame = executeGame;
+        for (const {definition, action, run} of extensions) {
+            const {name} = definition.function;
+            if (enabled(agent,name)) this.tools.set(name,{definition,is_action:action,run});
+        }
+        for (const [name,tool] of availableTools(agent)) {
+            if (hidden.has(name) || this.tools.has(name)) continue;
+            const {description,parameters} = tool;
+            const definition = {type:'function',function:{name,description,parameters}};
+            this.tools.set(name,{...tool,definition});
+        }
+        this.definitions = Array.from(this.tools.values(), tool => tool.definition);
+    }
+
+    isAction(name) {
+        return !!this.tools.get(name.replace(/^!/,''))?.is_action;
+    }
+
+    async execute(name, args = {}) {
+        const tool = this.tools.get(name.replace(/^!/,''));
+        if (!tool) throw new Error(`Tool ${name} not found or disabled`);
+        validateArguments(tool.definition,args);
+        if (tool.run) return tool.run(args);
+        if (this.executeGame) return this.executeGame(tool.name,args);
+        const agent = this.agent;
+        const values = Object.keys(tool.parameters.properties).map(key => {
+            if (!Object.hasOwn(args,key) || args[key] === undefined) return undefined;
+            const param = tool.command?.params?.[key];
+            return param ? commandValue(key,param,args[key]) : args[key];
+        });
+        const unavailable = tool.command && commandUnavailableMessage(agent,tool.name);
+        if (unavailable) return unavailable;
+        if (tool.name === 'stop') agent.agentSystem?.cancelTask();
+        if (tool.name === 'help') return 'Available native tools (use function calls; requestTools can grant available actions):\n' + JSON.stringify(this.definitions,null,2);
+        return tool.execute(agent,...values);
+    }
+}
+
 export function getToolDefinitions(agent) {
-    return [...availableTools(agent).values()].map(({ name, description, parameters }) => ({
-        type: 'function', function: { name, description, parameters },
-    }));
+    return new ToolCatalog(agent).definitions;
 }
 
 export function getToolDocs(agent) {
-    return JSON.stringify(getToolDefinitions(agent), null, 2);
+    return JSON.stringify(getToolDefinitions(agent),null,2);
 }
 
-export function isToolAction(agent, name) {
-    return availableTools(agent).get(name.replace(/^!/, ''))?.is_action || false;
+export function isToolAction(agent,name) {
+    return new ToolCatalog(agent).isAction(name);
 }
 
-export async function executeTool(agent, name, args = {}) {
-    const tool = availableTools(agent).get(name.replace(/^!/, ''));
-    if (!tool) throw new Error(`Tool ${name} not found or disabled`);
-    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments must be an object');
-    const schema = tool.parameters;
-    for (const key of Object.keys(args)) {
-        if (!Object.hasOwn(schema.properties, key)) throw new Error(`Unknown argument: ${key}`);
-    }
-    const values = [];
-    for (const [key, prop] of Object.entries(schema.properties)) {
-        let value = args[key];
-        if (value === undefined && !schema.required.includes(key)) { values.push(undefined); continue; }
-        const valid = prop.type === 'integer' ? Number.isSafeInteger(value)
-            : prop.type === 'number' ? typeof value === 'number' && Number.isFinite(value)
-            : prop.type === 'object' && visionSettings(agent?.prompter?.profile, settings).buildingTools ? value !== null && typeof value === 'object' && !Array.isArray(value)
-            : typeof value === prop.type;
-        if (!valid) throw new Error(`Param '${key}' must be of type ${prop.type}`);
-        const original = tool.command?.params?.[key];
-        if (original?.domain) {
-            const [min, max, interval = '[)'] = original.domain;
-            if ((interval[0] === '[' ? value < min : value <= min) || (interval[1] === ']' ? value > max : value >= max))
-                throw new Error(`Param '${key}' is outside its allowed range`);
-        }
-        if (['BlockName', 'ItemName', 'BlockOrItemName'].includes(original?.type)) {
-            value = normalizeMinecraftName(value);
-            if (value.endsWith('plank') || value.endsWith('seed')) value += 's';
-            const block = original.type !== 'ItemName' && getBlockId(value) != null;
-            const item = original.type !== 'BlockName' && getItemId(value) != null;
-            if (!block && !item) throw new Error(`Invalid block or item type: ${value}`);
-        }
-        values.push(value);
-    }
-    const unavailable = tool.command ? commandUnavailableMessage(agent, tool.name) : null;
-    if (unavailable) return unavailable;
-    if (tool.name === 'stop') agent.agentSystem?.cancelTask();
-    if (tool.name === 'help') return 'Available native tools (use function calls; requestTools can grant available actions):\n' + getToolDocs(agent);
-    return await tool.execute(agent, ...values);
+export async function executeTool(agent,name,args) {
+    return new ToolCatalog(agent).execute(name,args);
 }

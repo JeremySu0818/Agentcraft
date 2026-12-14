@@ -1,15 +1,33 @@
+import { commandRegex, argRegex } from './syntax.js';
+export { containsCommand } from './syntax.js';
 import { getBlockId, getItemId, normalizeMinecraftName } from "../../utils/mcdata.js";
 import { actionsList } from './actions.js';
 import { queryList } from './queries.js';
 import { topographyList } from './topography.js';
 import settings from '../settings.js';
 import { terrainUnavailableMessage } from '../topography/service.js';
+import { cameraIsFair } from '../fairplay/vision_rule.js';
 
-let suppressNoDomainWarning = true;
+const mandatory = new Set(['stop', 'stats', 'inventory', 'goal']);
+const codeTools = new Set(['newAction', 'executeCode', 'generateAugment']);
+export function enabled(agent, name) {
+    name = name.replace(/^!/, '');
+    if (mandatory.has(name)) return true;
+    if (codeTools.has(name) && !settings.allow_insecure_coding) return false;
+    const blocked = agent?.blocked_actions ?? settings.blocked_actions ?? [];
+    return !blocked.some(value => {
+        const id = value.replace(/^!/, '');
+        return id === name || (id === 'goToCoordinates' && ['observeFrom', 'walkToCoordinates'].includes(name));
+    });
+}
 
-const commandList = queryList.concat(topographyList, actionsList);
-const commandMap = {};
+const commandList = queryList.concat({
+    name: '!help', description: 'Lists all available commands and their descriptions.',
+    perform: async agent => getCommandDocs(agent)
+}, topographyList, actionsList);
+const commandMap = Object.create(null);
 for (let command of commandList) {
+    if (commandMap[command.name]) throw new Error('Duplicate command ' + command.name);
     commandMap[command.name] = command;
 }
 
@@ -26,9 +44,17 @@ function topographyDisabled(agent) {
     return enabled === false;
 }
 
-/** True when a command is hidden for this agent (the map commands while `cartography_enabled` is off). */
+// The camera's commands, hidden while fair play limits sight (fairplay/vision_rule.js).
+const CAMERA_COMMANDS = new Set(['!lookAtPlayer', '!lookAtPosition']);
+
+/**
+ * True when a command is hidden for this agent: the map commands while `cartography_enabled` is off, and the
+ * camera's while fair play limits sight (its pictures show dark places lit).
+ */
 export function isCommandHidden(agent, name) {
     const commandName = name.startsWith('!') ? name : `!${name}`;
+    if (!enabled(agent, commandName)) return true;
+    if (CAMERA_COMMANDS.has(commandName)) return !cameraIsFair(agent?.prompter?.profile, settings);
     return TOPOGRAPHY_COMMANDS.has(commandName) && topographyDisabled(agent);
 }
 
@@ -46,32 +72,10 @@ export function getCommand(name) {
     return commandMap[name];
 }
 
-export function blacklistCommands(commands) {
-    const unblockable = ['!stop', '!stats', '!inventory', '!goal'];
-    for (let command_name of commands) {
-        if (unblockable.includes(command_name)){
-            console.warn(`Command ${command_name} is unblockable`);
-            continue;
-        }
-        delete commandMap[command_name];
-        delete commandList.find(command => command.name === command_name);
-    }
-}
-
-const commandRegex = /!(\w+)(?:\(((?:-?\d+(?:\.\d+)?|true|false|"[^"]*")(?:\s*,\s*(?:-?\d+(?:\.\d+)?|true|false|"[^"]*"))*)\))?/
-const argRegex = /-?\d+(?:\.\d+)?|true|false|"[^"]*"/g;
-
-export function containsCommand(message) {
-    const commandMatch = message.match(commandRegex);
-    if (commandMatch)
-        return "!" + commandMatch[1];
-    return null;
-}
-
-export function commandExists(commandName) {
+export function commandExists(commandName, agent) {
     if (!commandName.startsWith("!"))
         commandName = "!" + commandName;
-    return commandMap[commandName] !== undefined;
+    return commandMap[commandName] !== undefined && (!agent || !isCommandHidden(agent, commandName));
 }
 
 /**
@@ -96,30 +100,28 @@ function parseBoolean(input) {
     }
 }
 
-/**
- * @param {number} value - the value to check
- * @param {number} lowerBound
- * @param {number} upperBound
- * @param {string} endpointType - The type of the endpoints represented as a two character string. `'[)'` `'()'` 
- */
-function checkInInterval(number, lowerBound, upperBound, endpointType) {
-    switch (endpointType) {
-        case '[)':
-            return lowerBound <= number && number < upperBound;
-        case '()':
-            return lowerBound < number && number < upperBound;
-        case '(]':
-            return lowerBound < number && number <= upperBound;
-        case '[]':
-            return lowerBound <= number && number <= upperBound;
-        default:
-            throw new Error('Unknown endpoint type:', endpointType)
+// Both inline commands and native calls resolve names against the active
+// Minecraft registry and use the same interval semantics.
+export function commandValue(key, param, value) {
+    if (param.domain) {
+        const [min,max,bounds = '[)'] = param.domain;
+        if ((bounds[0] === '[' ? value < min : value <= min) ||
+            (bounds[1] === ']' ? value > max : value >= max))
+            throw new Error(`Param '${key}' is outside its allowed range ${bounds[0]}${min}, ${max}${bounds[1]}`);
     }
+    if (['BlockName','ItemName','BlockOrItemName'].includes(param.type)) {
+        value = normalizeMinecraftName(value);
+        if (value.endsWith('plank') || value.endsWith('seed')) value += 's';
+        const block = param.type !== 'ItemName' && getBlockId(value) != null;
+        const item = param.type !== 'BlockName' && getItemId(value) != null;
+        if (!item && !block) {
+            const type = {BlockName:'block',ItemName:'item',BlockOrItemName:'block or item'}[param.type];
+            throw new Error(`Invalid ${type} type: ${value}.`);
+        }
+    }
+    return value;
 }
 
-
-
-// todo: handle arrays?
 /**
  * Returns an object containing the command, the command name, and the comand parameters.
  * If parsing unsuccessful, returns an error message as a string.
@@ -154,53 +156,13 @@ export function parseCommandMessage(message) {
             arg = arg.substring(1, arg.length-1);
         }
         
-        //Convert to the correct type
-        switch(param.type) {
-            case 'int':
-                arg = Number.parseInt(arg); break;
-            case 'float':
-                arg = Number.parseFloat(arg); break;
-            case 'boolean':
-                arg = parseBoolean(arg); break;
-            case 'BlockName':
-            case 'BlockOrItemName':
-            case 'ItemName':
-                arg = normalizeMinecraftName(arg);
-                if (arg.endsWith('plank') || arg.endsWith('seed'))
-                    arg += 's'; // add 's' to for common mistakes like "oak_plank" or "wheat_seed"
-            case 'string':
-                break;
-            default:
-                throw new Error(`Command '${commandName}' parameter '${paramNames[i]}' has an unknown type: ${param.type}`);
-        }
-        if(arg === null || Number.isNaN(arg))
-            return `Error: Param '${paramNames[i]}' must be of type ${param.type}.`
-
-        if(typeof arg === 'number') { //Check the domain of numbers
-            const domain = param.domain;
-            if(domain) {
-                /**
-                 * Javascript has a built in object for sets but not intervals.
-                 * Currently the interval (lowerbound,upperbound] is represented as an Array: `[lowerbound, upperbound, '(]']`
-                 */
-                if (!domain[2]) domain[2] = '[)'; //By default, lower bound is included. Upper is not.
-
-                if(!checkInInterval(arg, ...domain)) {
-                    return `Error: Param '${paramNames[i]}' must be an element of ${domain[2][0]}${domain[0]}, ${domain[1]}${domain[2][1]}.`;
-                    //Alternatively arg could be set to the nearest value in the domain.
-                }
-            } else if (!suppressNoDomainWarning) {
-                console.warn(`Command '${commandName}' parameter '${paramNames[i]}' has no domain set. Expect any value [-Infinity, Infinity].`)
-                suppressNoDomainWarning = true; //Don't spam console. Only give the warning once.
-            }
-        } else if(param.type === 'BlockName') { //Check that there is a block with this name
-            if(getBlockId(arg) == null) return  `Invalid block type: ${arg}.`
-        } else if(param.type === 'ItemName') { //Check that there is an item with this name
-            if(getItemId(arg) == null) return `Invalid item type: ${arg}.`
-        } else if(param.type === 'BlockOrItemName') {
-            if(getBlockId(arg) == null && getItemId(arg) == null) return  `Invalid block or item type: ${arg}.`
-        }
-        args[i] = arg;
+        if (param.type === 'int' || param.type === 'float') {
+            arg = arg === '' ? NaN : Number(arg);
+            if (!Number.isFinite(arg) || (param.type === 'int' && !Number.isSafeInteger(arg))) arg = null;
+        } else if (param.type === 'boolean') arg = parseBoolean(arg);
+        if (arg === null) return `Error: Param '${paramNames[i]}' must be of type ${param.type}.`;
+        try { args[i] = commandValue(paramNames[i],param,arg); }
+        catch (error) { return error.message; }
     }
     
     return { commandName, args };
@@ -283,9 +245,7 @@ export function getCommandDocs(agent) {
         if (isCommandHidden(agent, command.name)) {
             continue;
         }
-        if (agent.blocked_actions.includes(command.name)) {
-            continue;
-        }
+
         docs += command.name + ': ' + command.description + '\n';
         if (command.params) {
             docs += 'Params:\n';

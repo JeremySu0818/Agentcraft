@@ -1,6 +1,6 @@
 # Persistent autonomous missions
 
-Enable `"autonomous_missions": true` in a bot profile. Andy's profile enables it.
+Enable Autonomous missions for a tool-capable bot in Setup or the dashboard. In a legacy profile use `"autonomous_missions": true`.
 Restart the bot to load code/profile changes. The existing native and Brain modes
 remain available for other profiles; autonomous missions do not use their old
 self-prompt loop or a cumulative step/tool budget.
@@ -8,7 +8,7 @@ self-prompt loop or a cumulative step/tool budget.
 ## Player workflow
 
 Tell the bot what to accomplish in normal chat. It saves the **complete original
-message** in `bots/<name>/missions/<world-hash>/<mission-id>/MISSION.md`. As long
+message** under the workspace in `bots/<name>/missions/<world-hash>/<mission-id>/MISSION.md`. As long
 as the model's available context capacity allows, every autonomous decision turn
 injects the **complete, unsummarized latest `MISSION.md`** verbatim. When context
 space is tight, non-authoritative history (tool results, working memory, and
@@ -120,7 +120,7 @@ world events, and errors, alongside a human-readable `activity.log`.
 Run unit/regression checks:
 
 ```sh
-node --test --test-concurrency=4 'tests/**/*.test.js'
+npm test
 ```
 
 For isolated Java 26.3 game tests, set `MC_TEST_SERVER_JAR` to a matching vanilla

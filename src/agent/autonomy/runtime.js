@@ -1,3 +1,6 @@
+import { acquireLock } from '../../config/lock.js';
+import { terrainContext } from '../topography/service.js';
+import { botPath } from '../../config/paths.js';
 import {survey,volume,changes,interaction} from '../spatial/observe.js';
 import {skipMiningTarget} from '../library/mining.js';
 import {withInventory,expected} from './inventory.js';
@@ -9,14 +12,13 @@ import settings from '../settings.js';
 import { MissionStore, observation, digest } from './store.js';
 import { buildMissionContext, buildRoutingContext } from './context_budget.js';
 import { isContextLengthError, recordContextLimitError, calibrateTokenEstimator, probeModelContextWindow } from '../../models/context_limits.js';
-import { capabilityTools, runCapability } from './capabilities.js';
-import { getToolDefinitions, executeTool, isToolAction } from '../commands/tool_registry.js';
+import { missionCapabilities } from './capabilities.js';
+import { ToolCatalog, executeTool } from '../commands/tool_registry.js';
 import { functionTool, validateArguments, chatText } from '../agents/structured.js';
 import { asToolResult, toolResult } from '../tool_result.js';
 
 const string={type:'string'},integer={type:'integer'};
 const operations=new AsyncLocalStorage();
-const ACTION_CAPABILITIES=new Set(['buildPortal','travelRoute','exploreStructure','enterPortal','smithItem','manageInventory','exploreResource','travelToLocation','minecraftCommand','interactBlock']);
 const routingTools=[
     functionTool('assignMission','The player assigned new work. Preserve their complete message as the mission; do not summarise it here.',{}),
     functionTool('amendMission','The player changes, clarifies, or adds requirements to the current mission. Preserve the full message as a source addendum.',{}),
@@ -41,9 +43,10 @@ export const missionTools=[
 const hidden=new Set(['goal','endGoal','restart','stfu','stop','stay','newAction','executeCode','generateAugment','taskDone','taskBlocked']);
 export class MissionRuntime {
     constructor(agent,{root,now=Date.now,request,execute,store,wait}={}) {
-        this.agent=agent;this.now=now;this.root=root||path.resolve('bots',agent.name,'missions');
+        this.agent=agent;this.now=now;this.root=root||botPath(agent.name, 'missions');
         this._customRequest=Boolean(request);
         this.request=request||((history,prompt,tools,role,options)=>agent.prompter.requestTools(history,prompt,tools,null,agent.prompter.chat_model,role,options));
+        this.executeOverride=execute;
         const executeGame=execute||((name,args)=>executeTool(agent,name,args));
         this.execute=(name,args)=>{this.assertCurrent();return executeGame(name,args);};
         this.sleep=wait||delay;this.store=store;this.closed=false;this.generation=0;this.running=null;this.chat=Promise.resolve();this.inbox=[];
@@ -61,15 +64,8 @@ export class MissionRuntime {
     }
     start() {
         if(!this.store)this.store=new MissionStore(this.root,this.scope(),{now:this.now,agentName:this.agent.name});
-        const lock=path.join(this.store.root,'runtime.lock');fs.mkdirSync(this.store.root,{recursive:true});
-        if(!this.lock) {
-            if(fs.existsSync(lock)) {
-                const pid=Number(fs.readFileSync(lock,'utf8'));
-                try{process.kill(pid,0);throw new Error(`Mission is already owned by process ${pid}`);}catch(error){if(error.code!=='ESRCH')throw error;}
-                fs.unlinkSync(lock);
-            }
-            const fd=fs.openSync(lock,'wx',0o600);fs.writeFileSync(fd,String(process.pid));fs.closeSync(fd);this.lock=lock;
-        }
+        fs.mkdirSync(this.store.root,{recursive:true});
+        this.releaseLock ??= acquireLock(path.join(this.store.root,'runtime.lock'),'Mission is already owned by another process');
         this.closed=false;
         this.store.printActivity=true;
         if(this.store.mission?.status==='running')this.store.mission.status='active';
@@ -90,6 +86,25 @@ export class MissionRuntime {
             if(pause)m.status='paused';m.reason=reason;m.retryAt=this.now()+1000;
             this.store.journal(pause?'mission_paused':'mission_interrupted',{reason,state:observation(this.agent.bot)});this.store.save();
         }
+    }
+    summary() {
+        if (!this.store?.mission) return null;
+        const {id, status, reason, plan, revision, actions, requests, createdAt, notes} = this.store.mission;
+        return {id, status, reason, plan, revision, actions, requests, createdAt, notes:notes.slice(-5)};
+    }
+    async operator(action, text) {
+        if (action === 'read') return {mission:this.summary(), text:this.store.mission ? this.store.raw() : ''};
+        if (action === 'assign') {
+            if (typeof text !== 'string' || !text.trim()) throw new Error('empty');
+            await this.interrupt();
+            this.store.create(text, 'ADMIN');
+            this.pump();
+        } else {
+            if (!['pause','resume','cancel'].includes(action) || !this.store.mission ||
+                ['completed','cancelled'].includes(this.store.mission.status)) throw new Error('noMission');
+            await this.control(action);
+        }
+        return {mission:this.summary()};
     }
     async control(action) {
         if(!this.store?.mission)return 'No active mission.';
@@ -215,15 +230,15 @@ export class MissionRuntime {
         this.store.journal('runtime_error',{error:error.stack||error.message,retryAt:m.retryAt,status:m.status});this.store.save();
         if(m.errors===1)await this.say(m.source,m.status==='needs_input'?m.reason:'Mission retained; encountered a connection or runtime error and will retry after backoff.');
     }
-    assembleTurnContext({ markActivePageDelivered = false } = {}) {
+    assembleTurnContext({ markActivePageDelivered = false, tools = this.definitions(), terrain } = {}) {
         return buildMissionContext({
             store:this.store,
             bot:this.agent.bot,
-            spatialSummary:this.spatialSummary(),
+            spatialSummary:terrain ? {...this.spatialSummary(),cartography:terrain} : this.spatialSummary(),
             model:this.missionModel(),
             profile:this.agent.prompter?.profile,
             settings,
-            tools:this.definitions(),
+            tools,
             runtimeLimitTokens:this._runtimeContextTokens,
             languageGuidance:this.languageGuidance(),
             profileGuidance:this.profileGuidance(),
@@ -244,8 +259,11 @@ export class MissionRuntime {
                 detailTool:'surveyEnvironment / inspectVolume'};
         }catch(error){return {unavailable:error.message};}
     }
-    definitions() {
-        return [...missionTools,...capabilityTools,...getToolDefinitions(this.agent).filter(t=>!hidden.has(t.function.name)&&!capabilityTools.some(c=>c.function.name===t.function.name))];
+    catalog() {
+        return new ToolCatalog(this.agent,{hidden, extensions:missionCapabilities(this),executeGame:this.executeOverride});
+    }
+    definitions(catalog = this.catalog()) {
+        return [...missionTools,...catalog.definitions];
     }
     async run(generation) {
         const model=this.missionModel();
@@ -257,10 +275,13 @@ export class MissionRuntime {
             if(this.agent.bot.health<=0)return;
             if(/^mode:(?:self_preservation|self_defense|cowardice|unstuck)/.test(this.agent.actions?.currentActionLabel||'')) {await this.wait(300);continue;}
             if(m.retryAt>this.now()){await this.wait(Math.min(1000,m.retryAt-this.now()));continue;}
-            const definitions=this.definitions();
+            const terrain = await terrainContext(this.agent);
+            if (this.closed || generation !== this.generation) return;
+            const catalog=this.catalog();
+            const definitions=this.definitions(catalog);
             let ctx,text,calls,usage;
             for(let attempt=0;attempt<5;attempt++) {
-                ctx=this.assembleTurnContext({markActivePageDelivered:true});
+                ctx=this.assembleTurnContext({markActivePageDelivered:true,tools:definitions,terrain});
                 if(!ctx.fallbackMode&&m.fallbackBudget) m.fallbackBudget=null;
                 this.store.journal('model_request',{role:'mission',prompt:ctx.prompt,recent:ctx.recent,tools:definitions,fallbackMode:ctx.fallbackMode,contextBudget:ctx.modelInfo});
                 const usageBefore={...(this.agent.prompter?.usage?.byRole?.mission||{})};
@@ -296,11 +317,11 @@ export class MissionRuntime {
             try {
                 if(!def)throw new Error(`Tool ${call.name} is unavailable`);
                 validateArguments(def,call.arguments);
-                result=asToolResult(await this.guardedTool(call.name,call.arguments,generation));
+                result=asToolResult(await this.guardedTool(call.name,call.arguments,generation,catalog));
             }catch(error){result=toolResult('failed',error.message,error.code||'tool_error');}
             if(generation!==this.generation)return;
             const state=observation(this.agent.bot),entry={at:this.now(),name:call.name,args:call.arguments,result,state};
-            m.actions++;m.recent.push(entry);m.recent=m.recent.slice(-128);this.trackFailure(entry);
+            m.actions++;m.recent.push(entry);m.recent=m.recent.slice(-128);this.trackFailure(entry,catalog);
             this.store.journal('tool_result',entry);this.store.save();
             if(result.status==='ok'&&call.name==='finishMission'&&result.text.trim()){
                 for(const line of result.text.split('\n'))for(const part of line.match(/.{1,115}/gu)||[])await this.say(m.source,part);
@@ -309,7 +330,7 @@ export class MissionRuntime {
             await this.wait(25); // yield to chat, cancellation, physics and timers
         }
     }
-    trackFailure(entry) {
+    trackFailure(entry,catalog=this.catalog()) {
         const m=this.store.mission;
         const p=entry.state.position;
         const fingerprint=digest(JSON.stringify({inventory:entry.state.inventory,dimension:entry.state.dimension,cell:p&&[Math.floor(p.x/4),Math.floor(p.y/4),Math.floor(p.z/4)]}));
@@ -323,7 +344,7 @@ export class MissionRuntime {
         }
         if(m.recovery?.failedAction===entry.name)m.recovery=null;
         if(m.cooldowns[entry.name])delete m.cooldowns[entry.name];
-        const isAction=isToolAction(this.agent,entry.name)||ACTION_CAPABILITIES.has(entry.name);
+        const isAction=catalog.isAction(entry.name);
         if(!isAction||entry.name==='waitForWorld')return;
         const sig=digest(JSON.stringify(entry.args)),last3=m.recent.slice(-3);
         if(last3.length===3&&last3.every(r=>
@@ -339,7 +360,7 @@ export class MissionRuntime {
             m.recovery={reason:'No observable progress from repeated consecutive identical action',failedAction:entry.name,instruction:'Use a different action, target, or approach.'};
         }
     }
-    async tool(name,args) {
+    async tool(name,args,catalog=this.catalog()) {
         const m=this.store.mission;
         if(name==='readMission'){
             const ctx=this.assembleTurnContext();
@@ -391,8 +412,8 @@ export class MissionRuntime {
         const commandsAllowed=Boolean(m.commandsAllowed||this.agent.prompter?.profile?.allow_mission_commands===true);
         if(name==='setMode'&&args.mode_name==='cheat'&&args.on&&!commandsAllowed)return toolResult('blocked','Cheat mode requires explicit player or profile authorization for this mission.','command_permission');
         const cooldown=m.cooldowns[name];if(cooldown?.until>this.now())return toolResult('blocked',`Action temporarily cooled down after repeated failures: ${cooldown.reason}. Choose another strategy.`,'strategy_required');
-        const action=isToolAction(this.agent,name)||ACTION_CAPABILITIES.has(name);
-        const run=()=>capabilityTools.some(t=>t.function.name===name)?runCapability(this,name,args):this.execute(name,args);
+        const action=catalog.isAction(name);
+        const run=()=>{this.assertCurrent();return catalog.execute(name,args);};
         if(!action)return run();
         const perform=async()=>{
             const bot=this.agent.bot,targets=[],updates=[];
@@ -439,7 +460,7 @@ export class MissionRuntime {
         },1000);timer.unref?.();
         try {return await withInventory(this,name,args,perform);}finally{clearInterval(timer);}
     }
-    async guardedTool(name,args,generation) {
+    async guardedTool(name,args,generation,catalog=this.catalog()) {
         let updatedAt=this.now(),lastInventory=JSON.stringify(observation(this.agent.bot).inventory);
         let timer;const operation={generation,cancelled:false};
         const bot=this.agent.bot;
@@ -494,11 +515,11 @@ export class MissionRuntime {
                 }
             },250);timer.unref?.();
         });
-        try{return await Promise.race([operations.run(operation,()=>this.tool(name,args)),expired]);}finally{clearInterval(timer);if(watchMiningStall)bot.off('mining_progress',onMining);}
+        try{return await Promise.race([operations.run(operation,()=>this.tool(name,args,catalog)),expired]);}finally{clearInterval(timer);if(watchMiningStall)bot.off('mining_progress',onMining);}
     }
     close() {
         this.closed=true;this.generation++;this.agent.prompter?.cancelPending?.('mission');this.agent.prompter?.cancelPending?.('conversation');
-        if(this.lock&&fs.existsSync(this.lock)&&fs.readFileSync(this.lock,'utf8')===String(process.pid))fs.unlinkSync(this.lock);
-        this.lock=null;
+        this.releaseLock?.();
+        this.releaseLock=null;
     }
 }

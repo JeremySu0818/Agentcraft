@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import manager from '../src/agent/conversation.js';
+import {ConversationManager} from '../src/agent/conversation.js';
 
 function deferred() {
     let resolve;
@@ -10,9 +10,6 @@ function deferred() {
 
 function setup(t, overrides = {}) {
     const responses = [];
-    manager.convos = {};
-    manager.activeConversation = null;
-    manager._stopMonitor();
     const agent = {
         name: 'TestBot', last_sender: null,
         isIdle: () => false,
@@ -26,17 +23,17 @@ function setup(t, overrides = {}) {
         },
         ...overrides,
     };
-    manager.initAgent(agent);
+    const manager = new ConversationManager(agent);
     t.after(() => {
         for (const convo of Object.values(manager.convos)) convo.clearTimer();
         manager._stopMonitor();
     });
-    return { agent, responses };
+    return { manager, agent, responses };
 }
 
 test('ending a conversation invalidates an outstanding model decision', async t => {
     const decision = deferred();
-    const { responses } = setup(t, {
+    const { manager, responses } = setup(t, {
         prompter: { promptShouldRespondToBot: () => decision.promise },
     });
     const pending = manager.receiveFromBot('OtherBot', { message: 'hello', start: true });
@@ -50,7 +47,7 @@ test('ending a conversation invalidates an outstanding model decision', async t 
 
 test('restarting a conversation prevents the old decision from scheduling', async t => {
     const decision = deferred();
-    const { agent, responses } = setup(t, {
+    const { manager, agent, responses } = setup(t, {
         prompter: { promptShouldRespondToBot: () => decision.promise },
     });
     const pending = manager.receiveFromBot('OtherBot', { message: 'old', start: true });
@@ -67,7 +64,7 @@ test('restarting a conversation prevents the old decision from scheduling', asyn
 test('a newer message supersedes a slower response decision', async t => {
     const decision = deferred();
     let requests = 0;
-    setup(t, { prompter: { promptShouldRespondToBot: () => ++requests === 1 ? decision.promise : Promise.resolve(false) } });
+    const {manager} = setup(t, { prompter: { promptShouldRespondToBot: () => ++requests === 1 ? decision.promise : Promise.resolve(false) } });
     const pending = manager.receiveFromBot('OtherBot', { message: 'first', start: true });
     await manager.receiveFromBot('OtherBot', { message: 'second' });
     decision.resolve(true);
@@ -79,7 +76,7 @@ test('a newer message supersedes a slower response decision', async t => {
 
 test('ending during a self-prompter pause cannot schedule an inbound response', async t => {
     const pause = deferred();
-    setup(t, {
+    const {manager} = setup(t, {
         isIdle: () => true,
         self_prompter: { isActive: () => true, isPaused: () => false, pause: () => pause.promise },
     });
@@ -93,7 +90,7 @@ test('ending during a self-prompter pause cannot schedule an inbound response', 
 
 test('ending during an outbound start pause cannot restart the conversation', async t => {
     const pause = deferred();
-    setup(t, {
+    const {manager} = setup(t, {
         self_prompter: { isActive: () => true, isPaused: () => false, pause: () => pause.promise },
     });
     const pending = manager.startConversation('OtherBot', 'hello');

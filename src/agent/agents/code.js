@@ -1,3 +1,4 @@
+import { botPath } from '../../config/paths.js';
 import { readFileSync } from 'fs';
 import { writeFile, mkdir } from 'fs/promises';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -10,7 +11,7 @@ const log = createLogger('CodeAgent');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const augmentsPath = path.join(__dirname, '..', 'commands', 'tools', 'augments');
+
 
 const augmentRegistries = new WeakMap();
 
@@ -145,11 +146,11 @@ export class CodeAgent {
         const paramNames = parameters.map(p => p.name).join(', ');
         const argsObj = parameters.map(p => p.name).join(', ');
 
-        return `import BaseTool from "../../base_tool.js";
-import CommandProperty from "../../property.js";
-import * as skills from "../../../library/skills.js";
-import * as world from "../../../library/world.js";
-import { Vec3 } from "vec3";
+        return `import BaseTool from "${new URL('../commands/base_tool.js', import.meta.url)}";
+import CommandProperty from "${new URL('../commands/property.js', import.meta.url)}";
+import * as skills from "${new URL('../library/skills.js', import.meta.url)}";
+import * as world from "${new URL('../library/world.js', import.meta.url)}";
+import { Vec3 } from "${import.meta.resolve('vec3')}";
 
 class ${className} extends BaseTool {
     constructor() {
@@ -175,10 +176,11 @@ export default ${className};
     }
 
     async _saveAndRegister(fileName, source) {
+        const augmentsPath = botPath(this.agent.name, "augments");
         await mkdir(augmentsPath, { recursive: true });
 
         if (!/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(fileName)) throw new Error("Invalid augment name");
-        const filePath = path.join(augmentsPath, `${this.agent.name}-${fileName}.js`);
+        const filePath = path.join(augmentsPath, `${this.agent.name}-${fileName}.mjs`);
         await writeFile(filePath, source, 'utf8');
         log.info(`Saved to ${filePath}`);
 

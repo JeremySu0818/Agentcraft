@@ -2,7 +2,6 @@ import * as skills from './library/skills.js';
 import * as world from './library/world.js';
 import * as mc from '../utils/mcdata.js';
 import settings from './settings.js'
-import convoManager from './conversation.js';
 
 // What modes say goes to game chat at most once every 2 seconds, and the same line at most once every
 // 30 seconds. Modes update every 300 ms and a reflex that keeps failing fires again on each update, while
@@ -42,7 +41,7 @@ async function say(agent, message) {
 // the order of this list matters! first modes will be prioritized
 // while update functions are async, they should *not* be awaited longer than ~100ms as it will block the update loop
 // to perform longer actions, use the execute function which won't block the update loop
-const modes_list = [
+const createModes = () => [
     {
         name: 'self_preservation',
         description: 'Respond to drowning, burning, and damage at low health. Interrupts all actions.',
@@ -262,7 +261,7 @@ const modes_list = [
         last_entity: null,
         next_change: 0,
         update: function (agent) {
-            const entity = agent.bot.nearestEntity();
+            const entity = world.getNearestEntityWhere(agent.bot, () => true, 10);
             let entity_in_view = entity && entity.position.distanceTo(agent.bot.entity.position) < 10 && entity.name !== 'enderman';
             if (entity_in_view && entity !== this.last_entity) {
                 this.staring = true;
@@ -325,48 +324,43 @@ async function execute(mode, agent, func, timeout=-1) {
 
     if (should_reprompt) {
         // auto prompt to respond to the interruption
-        let role = convoManager.inConversation() ? agent.last_sender : 'system';
+        let role = agent.conversations?.inConversation() ? agent.last_sender : 'system';
         let logs = agent.bot.modes.flushBehaviorLog();
         agent.handleMessage(role, `(AUTO MESSAGE)Your previous action '${interrupted_action}' was interrupted by ${mode.name}.
         Your behavior log: ${logs}\nRespond accordingly.`);
     }
 }
 
-let _agent = null;
-const modes_map = {};
-for (let mode of modes_list) {
-    modes_map[mode.name] = mode;
-}
-
 class ModeController {
-    /*
-    SECURITY WARNING:
-    ModesController must be reference isolated. Do not store references to external objects like `agent`.
-    This object is accessible by LLM generated code, so any stored references are also accessible.
-    This can be used to expose sensitive information by malicious prompters.
-    */
-    constructor() {
+    // Generated code can reach bot.modes. Keep agent references and mutable
+    // mode state private, with a separate set for each bot.
+    #agent;
+    #modes = createModes();
+    #byName = new Map(this.#modes.map(mode => [mode.name,mode]));
+
+    constructor(agent) {
+        this.#agent = agent;
         this.behavior_log = '';
     }
 
     exists(mode_name) {
-        return modes_map[mode_name] != null;
+        return this.#byName.get(mode_name) != null;
     }
 
     setOn(mode_name, on) {
-        modes_map[mode_name].on = on;
+        this.#byName.get(mode_name).on = on;
     }
 
     isOn(mode_name) {
-        return modes_map[mode_name].on;
+        return this.#byName.get(mode_name).on;
     }
 
     pause(mode_name) {
-        modes_map[mode_name].paused = true;
+        this.#byName.get(mode_name).paused = true;
     }
 
     unpause(mode_name) {
-        const mode = modes_map[mode_name];
+        const mode = this.#byName.get(mode_name);
         //if  unpause func is defined and mode is currently paused
         if (mode.unpause && mode.paused) {
             mode.unpause();
@@ -375,7 +369,7 @@ class ModeController {
     }
 
     unPauseAll() {
-        for (let mode of modes_list) {
+        for (let mode of this.#modes) {
             if (mode.paused) console.log(`Unpausing mode ${mode.name}`);
             this.unpause(mode.name);
         }
@@ -383,7 +377,7 @@ class ModeController {
 
     getMiniDocs() { // no descriptions
         let res = 'Agent Modes:';
-        for (let mode of modes_list) {
+        for (let mode of this.#modes) {
             let on = mode.on ? 'ON' : 'OFF';
             res += `\n- ${mode.name}(${on})`;
         }
@@ -392,7 +386,7 @@ class ModeController {
 
     getDocs() {
         let res = 'Agent Modes:';
-        for (let mode of modes_list) {
+        for (let mode of this.#modes) {
             let on = mode.on ? 'ON' : 'OFF';
             res += `\n- ${mode.name}(${on}): ${mode.description}`;
         }
@@ -400,14 +394,14 @@ class ModeController {
     }
 
     async update() {
-        if (isDead(_agent.bot)) return;
-        if (_agent.isIdle()) {
+        if (isDead(this.#agent.bot)) return;
+        if (this.#agent.isIdle()) {
             this.unPauseAll();
         }
-        for (let mode of modes_list) {
-            let interruptible = mode.interrupts.some(i => i === 'all') || mode.interrupts.some(i => i === _agent.actions.currentActionLabel);
-            if (mode.on && !mode.paused && !mode.active && (_agent.isIdle() || interruptible)) {
-                await mode.update(_agent);
+        for (let mode of this.#modes) {
+            let interruptible = mode.interrupts.some(i => i === 'all') || mode.interrupts.some(i => i === this.#agent.actions.currentActionLabel);
+            if (mode.on && !mode.paused && !mode.active && (this.#agent.isIdle() || interruptible)) {
+                await mode.update(this.#agent);
             }
             if (mode.active) break;
         }
@@ -421,14 +415,14 @@ class ModeController {
 
     getJson() {
         let res = {};
-        for (let mode of modes_list) {
+        for (let mode of this.#modes) {
             res[mode.name] = mode.on;
         }
         return res;
     }
 
     loadJson(json) {
-        for (let mode of modes_list) {
+        for (let mode of this.#modes) {
             if (json[mode.name] != undefined) {
                 mode.on = json[mode.name];
             }
@@ -437,9 +431,8 @@ class ModeController {
 }
 
 export function initModes(agent) {
-    _agent = agent;
     // the mode controller is added to the bot object so it is accessible from anywhere the bot is used
-    agent.bot.modes = new ModeController();
+    agent.bot.modes = new ModeController(agent);
     if (agent.task) {
         agent.bot.restrict_to_inventory = agent.task.restrict_to_inventory;
     }

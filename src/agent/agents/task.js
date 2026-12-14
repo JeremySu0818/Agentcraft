@@ -1,4 +1,4 @@
-import { executeTool, getToolDefinitions, isToolAction } from '../commands/tool_registry.js';
+import { ToolCatalog } from '../commands/tool_registry.js';
 import { toolCallMessage, supportsToolImages } from '../../models/_tool_request.js';
 import settings from '../settings.js';
 import { asToolResult, toolResult, toolResultText } from '../tool_result.js';
@@ -57,8 +57,9 @@ export class TaskAgent {
                     else history.push({role:'user',content:`[Update from ${item.source}]: ${item.message}`});
                 }
                 if(this.cancelJob||shouldInterrupt()) break;
-                const available=getToolDefinitions(this.agent);
-                const definitions=available.filter(t=>!this.allowedTools||this.allowedTools.has(t.function.name)||!isToolAction(this.agent,t.function.name));
+                const catalog = new ToolCatalog(this.agent);
+                const available = catalog.definitions;
+                const definitions=available.filter(t=>!this.allowedTools||this.allowedTools.has(t.function.name)||!catalog.isAction(t.function.name));
                 if(!conversation) definitions.push(...controls);
                 narrator.startThinking();
                 const [text,calls]=conversation
@@ -102,27 +103,29 @@ export class TaskAgent {
                         } else {
                             if(!definitions.some(t=>t.function.name===call.name)) throw new Error(`Tool ${call.name} is not granted; use requestTools`);
                             await narrator.beforeTool(call);
-                            this.agent.self_prompter?.handleUserPromptedCmd(this.source==='system'||this.source===this.agent.name,isToolAction(this.agent,call.name));
+                            this.agent.self_prompter?.handleUserPromptedCmd(this.source==='system'||this.source===this.agent.name,catalog.isAction(call.name));
                             console.log(`[TaskAgent] Calling tool ${call.name}`,call.arguments);
-                            result=asToolResult(await executeTool(this.agent,call.name,call.arguments));usedTool=true;
+                            result=asToolResult(await catalog.execute(call.name,call.arguments));usedTool=true;
                         }
                     } catch(error) {result=toolResult('failed',error.message,error.code||'error');}
                     if(this.cancelJob||shouldInterrupt()) break;
                     const currentModel = conversation ? this.agent.prompter.chat_model : (this.model || this.agent.prompter.task_model || this.agent.prompter.chat_model);
                     if (visionSettings(this.agent.prompter.profile, settings).nativeVision && result.attachments?.length && !supportsToolImages(currentModel)) {
                         const vision = this.agent.prompter.vision_model;
-                        if (this.agent.prompter.profile?.vision_model && vision?.sendVisionRequest) {
+                        // The same vision model the legacy look commands use: vision_model,
+                        // or the chat model when the profile names none.
+                        if (vision?.sendVisionRequest) {
                             try {
                                 const image = await readFile(result.attachments[0].path);
                                 if(this.cancelJob||shouldInterrupt()) break;
                                 const description = await this._requestVision(vision, [], 'Describe this first-person Minecraft screenshot accurately.', image);
-                                result = {...result, text: `${result.text}\n[Separate vision model text fallback]: ${description}`, attachments: []};
+                                result = {...result, text: `${result.text}\n[Screenshot described in text by the vision model]: ${description}`, attachments: []};
                             } catch (error) { result = {...result, text:`${result.text}\n[Vision fallback failed: ${error.message}]`, attachments: []}; }
-                        } else result = {...result, text:`${result.text}\n[Image saved; this model has no configured native vision or separate vision model.]`, attachments: []};
+                        } else result = {...result, text:`${result.text}\n[Image saved; this model has no configured native vision and no vision model can describe it.]`, attachments: []};
                     }
                     if(this.cancelJob||shouldInterrupt()) break;
                     const content=toolResultText(result);
-                    const snapshot=visionSettings(this.agent.prompter.profile, settings).buildingTools && call.name === 'inspectBuilding' && result.status === 'ok' ? parseBuildingSnapshot(content) : null;
+                    const snapshot=visionSettings(this.agent.prompter.profile, settings).buildingTools && call.name === 'inspectBuilding' && result.status === 'ok' ? parseBuildingSnapshot(content, {summaries:true}) : null;
                     const recordedContent=snapshot ? buildingSnapshotSummary(snapshot) : content;
                     history.push({role:'tool',name:call.name,tool_call_id:call.id,content,
                         ...(visionSettings(this.agent.prompter.profile, settings).nativeVision && result.attachments?.length ? {attachments:result.attachments} : {})});

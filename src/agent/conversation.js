@@ -1,10 +1,5 @@
 import settings from './settings.js';
-import { containsCommand } from './commands/index.js';
-import { sendBotChatToServer } from './mindserver_proxy.js';
-
-let agent;
-let agent_names = [];
-let agents_in_game = [];
+import { containsCommand } from './commands/syntax.js';
 
 function runDetached(operation, context) {
     Promise.resolve(operation).catch(error => {
@@ -13,7 +8,8 @@ function runDetached(operation, context) {
 }
 
 export class Conversation {
-    constructor(name) {
+    constructor(name, agent) {
+        this.agent = agent;
         this.name = name;
         this.active = false;
         this.ignore_until_start = false;
@@ -46,14 +42,14 @@ export class Conversation {
         const full_message = compileInMessages(this);
         if (full_message.message.trim().length > 0) {
             runDetached(
-                agent.history.add(this.name, full_message.message),
+                this.agent.history.add(this.name, full_message.message),
                 `Failed to archive queued conversation with ${this.name}`
             );
         }
         // add the full queued messages to history, but don't respond
 
-        if (agent.last_sender === this.name)
-            agent.last_sender = null;
+        if (this.agent.last_sender === this.name)
+            this.agent.last_sender = null;
     }
 
     queue(message) {
@@ -62,22 +58,21 @@ export class Conversation {
 }
 
 const WAIT_TIME_START = 30000;
-class ConversationManager {
-    constructor() {
-        this.convos = {};
+export class ConversationManager {
+    constructor(agent) {
+        this.agent = agent;
+        this.names = new Set();
+        this.online = new Set();
+        this.convos = Object.create(null);
         this.activeConversation = null;
         this.awaiting_response = false;
         this.connection_timeout = null;
         this.wait_time_limit = WAIT_TIME_START;
     }
 
-    initAgent(a) {
-        agent = a;
-    }
-
     _getConvo(name) {
         if (!this.convos[name])
-            this.convos[name] = new Conversation(name);
+            this.convos[name] = new Conversation(name,this.agent);
         return this.convos[name];
     }
 
@@ -95,11 +90,11 @@ class ConversationManager {
             last_time = Date.now();
             let convo_partner = this.activeConversation.name;
 
-            if (this.awaiting_response && agent.isIdle()) {
+            if (this.awaiting_response && this.agent.isIdle()) {
                 wait_time += delta;
                 if (wait_time > this.wait_time_limit) {
                     runDetached(
-                        agent.handleMessage('system', `${convo_partner} hasn't responded in ${this.wait_time_limit/1000} seconds, respond with a message to them or your own action.`),
+                        this.agent.handleMessage('system', `${convo_partner} hasn't responded in ${this.wait_time_limit/1000} seconds, respond with a message to them or your own action.`),
                         `Failed to prompt for stalled conversation with ${convo_partner}`
                     );
                     wait_time = 0;
@@ -117,10 +112,10 @@ class ConversationManager {
                         this._clearMonitorTimeouts();
                         return;
                     }
-                    if (!agent.self_prompter.isPaused()) {
+                    if (!this.agent.self_prompter.isPaused()) {
                         this.endConversation(convo_partner);
                         runDetached(
-                            agent.handleMessage('system', `${convo_partner} disconnected, conversation has ended.`),
+                            this.agent.handleMessage('system', `${convo_partner} disconnected, conversation has ended.`),
                             `Failed to report disconnected conversation partner ${convo_partner}`
                         );
                     }
@@ -149,8 +144,8 @@ class ConversationManager {
         convo.reset();
         const generation = convo.responseGeneration;
 
-        if (agent.self_prompter.isActive()) {
-            await agent.self_prompter.pause();
+        if (this.agent.self_prompter.isActive()) {
+            await this.agent.self_prompter.pause();
         }
         if (convo.responseGeneration !== generation || convo.active)
             return;
@@ -169,13 +164,13 @@ class ConversationManager {
 
     sendToBot(send_to, message, start=false, open_chat=true) {
         if (!this.isOtherAgent(send_to)) {
-            console.warn(`${agent.name} tried to send bot message to non-bot ${send_to}`);
+            console.warn(`${this.agent.name} tried to send bot message to non-bot ${send_to}`);
             return;
         }
         const convo = this._getConvo(send_to);
 
         if (settings.chat_bot_messages && open_chat)
-            runDetached(agent.openChat(`(To ${send_to}) ${message}`), `Failed to mirror message to ${send_to}`);
+            runDetached(this.agent.openChat(`(To ${send_to}) ${message}`), `Failed to mirror message to ${send_to}`);
 
         if (convo.ignore_until_start)
             return;
@@ -189,7 +184,7 @@ class ConversationManager {
         };
 
         this.awaiting_response = true;
-        sendBotChatToServer(send_to, json);
+        this.agent.control.sendChat(send_to, json);
     }
 
     async receiveFromBot(sender, received) {
@@ -216,13 +211,13 @@ class ConversationManager {
         convo.queue(received);
 
         // responding to conversation takes priority over self prompting
-        if (agent.self_prompter.isActive()){
-            await agent.self_prompter.pause();
+        if (this.agent.self_prompter.isActive()){
+            await this.agent.self_prompter.pause();
         }
 
         if (convo.responseGeneration !== generation)
             return;
-        await _scheduleProcessInMessage(sender, received, convo, generation);
+        await this._scheduleProcessInMessage(sender, received, convo, generation);
     }
 
     responseScheduledFor(sender) {
@@ -233,20 +228,20 @@ class ConversationManager {
     }
 
     isOtherAgent(name) {
-        return agent_names.some((n) => n === name);
+        return this.names.has(name);
     }
 
     otherAgentInGame(name) {
-        return agents_in_game.some((n) => n === name);
+        return this.online.has(name);
     }
 
     updateAgents(agents) {
-        agent_names = agents.map(a => a.name);
-        agents_in_game = agents.filter(a => a.in_game).map(a => a.name);
+        this.names = new Set(agents.map(a => a.name));
+        this.online = new Set(agents.filter(a => a.in_game).map(a => a.name));
     }
 
     getInGameAgents() {
-        return agents_in_game;
+        return [...this.online];
     }
 
     inConversation(other_agent=null) {
@@ -264,8 +259,8 @@ class ConversationManager {
         if (this.activeConversation?.name === sender) {
             this._stopMonitor();
             this.activeConversation = null;
-            if (agent.self_prompter.isPaused() && !this.inConversation()) {
-                runDetached(_resumeSelfPrompter(), 'Failed to resume self-prompting after conversation end');
+            if (this.agent.self_prompter.isPaused() && !this.inConversation()) {
+                runDetached(this._resumeSelfPrompter(), 'Failed to resume self-prompting after conversation end');
             }
         }
     }
@@ -274,8 +269,8 @@ class ConversationManager {
         for (const sender in this.convos) {
             this.endConversation(sender);
         }
-        if (agent.self_prompter.isPaused()) {
-            runDetached(_resumeSelfPrompter(), 'Failed to resume self-prompting after ending conversations');
+        if (this.agent.self_prompter.isPaused()) {
+            runDetached(this._resumeSelfPrompter(), 'Failed to resume self-prompting after ending conversations');
         }
     }
 
@@ -286,10 +281,81 @@ class ConversationManager {
             this.endConversation(sender);
         }
     }
-}
 
-const convoManager = new ConversationManager();
-export default convoManager;
+    async _scheduleProcessInMessage(sender, received, convo, generation) {
+        let otherAgentBusy = containsCommand(received.message);
+
+        const scheduleResponse = (delay) => {
+            if (convo.responseGeneration !== generation || convo.ignore_until_start)
+                return;
+            convo.inMessageTimer = setTimeout(() => {
+                if (convo.responseGeneration === generation)
+                    this._processInMessageQueue(sender);
+            }, delay);
+        };
+
+        if (!this.agent.isIdle() && otherAgentBusy) {
+            // both are busy
+            let canTalkOver = talkOverActions.some(a => this.agent.actions.currentActionLabel.includes(a));
+            if (canTalkOver)
+                scheduleResponse(fastDelay);
+            // otherwise don't respond
+        }
+        else if (otherAgentBusy)
+            // other bot is busy but I'm not
+            scheduleResponse(longDelay);
+        else if (!this.agent.isIdle()) {
+            // I'm busy but other bot isn't
+            let canTalkOver = talkOverActions.some(a => this.agent.actions.currentActionLabel.includes(a));
+            if (canTalkOver) {
+                scheduleResponse(fastDelay);
+            }
+            else {
+                let shouldRespond = await this.agent.prompter.promptShouldRespondToBot(received.message);
+                console.log(`${this.agent.name} decided to ${shouldRespond?'respond':'not respond'} to ${sender}`);
+                if (shouldRespond)
+                    scheduleResponse(fastDelay);
+            }
+        }
+        else {
+            // neither are busy
+            scheduleResponse(fastDelay);
+        }
+    }
+
+    _processInMessageQueue(name) {
+        const convo = this._getConvo(name);
+        convo.inMessageTimer = null;
+        if (convo.ignore_until_start || convo.in_queue.length === 0)
+            return;
+        this._handleFullInMessage(name, compileInMessages(convo));
+    }
+
+    _handleFullInMessage(sender, received) {
+        console.log(`${this.agent.name} responding to "${received.message}" from ${sender}`);
+
+        const convo = this._getConvo(sender);
+        convo.active = true;
+
+        let message = _tagMessage(received.message);
+        if (received.end) {
+            this.endConversation(sender);
+            message = `Conversation with ${sender} ended with message: "${message}"`;
+            sender = 'system'; // bot will respond to system instead of the other bot
+        }
+        else if (received.start)
+            this.agent.shut_up = false;
+        convo.inMessageTimer = null;
+        runDetached(this.agent.handleMessage(sender, message), `Failed to handle queued conversation message from ${sender}`);
+    }
+
+    async _resumeSelfPrompter() {
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        if (this.agent.self_prompter.isPaused() && !this.inConversation()) {
+            this.agent.self_prompter.start();
+        }
+    }
+}
 
 /*
 This function controls conversation flow by deciding when the bot responds.
@@ -303,54 +369,6 @@ The logic is as follows:
 const talkOverActions = ['stay', 'followPlayer', 'mode:']; // all mode actions
 const fastDelay = 200;
 const longDelay = 5000;
-async function _scheduleProcessInMessage(sender, received, convo, generation) {
-    let otherAgentBusy = containsCommand(received.message);
-
-    const scheduleResponse = (delay) => {
-        if (convo.responseGeneration !== generation || convo.ignore_until_start)
-            return;
-        convo.inMessageTimer = setTimeout(() => {
-            if (convo.responseGeneration === generation)
-                _processInMessageQueue(sender);
-        }, delay);
-    };
-
-    if (!agent.isIdle() && otherAgentBusy) {
-        // both are busy
-        let canTalkOver = talkOverActions.some(a => agent.actions.currentActionLabel.includes(a));
-        if (canTalkOver)
-            scheduleResponse(fastDelay);
-        // otherwise don't respond
-    }
-    else if (otherAgentBusy)
-        // other bot is busy but I'm not
-        scheduleResponse(longDelay);
-    else if (!agent.isIdle()) {
-        // I'm busy but other bot isn't
-        let canTalkOver = talkOverActions.some(a => agent.actions.currentActionLabel.includes(a));
-        if (canTalkOver) {
-            scheduleResponse(fastDelay);
-        }
-        else {
-            let shouldRespond = await agent.prompter.promptShouldRespondToBot(received.message);
-            console.log(`${agent.name} decided to ${shouldRespond?'respond':'not respond'} to ${sender}`);
-            if (shouldRespond)
-                scheduleResponse(fastDelay);
-        }
-    }
-    else {
-        // neither are busy
-        scheduleResponse(fastDelay);
-    }
-}
-
-function _processInMessageQueue(name) {
-    const convo = convoManager._getConvo(name);
-    convo.inMessageTimer = null;
-    if (convo.ignore_until_start || convo.in_queue.length === 0)
-        return;
-    _handleFullInMessage(name, compileInMessages(convo));
-}
 
 export function compileInMessages(convo) {
     let pack = {};
@@ -363,31 +381,6 @@ export function compileInMessages(convo) {
     return pack;
 }
 
-function _handleFullInMessage(sender, received) {
-    console.log(`${agent.name} responding to "${received.message}" from ${sender}`);
-
-    const convo = convoManager._getConvo(sender);
-    convo.active = true;
-
-    let message = _tagMessage(received.message);
-    if (received.end) {
-        convoManager.endConversation(sender);
-        message = `Conversation with ${sender} ended with message: "${message}"`;
-        sender = 'system'; // bot will respond to system instead of the other bot
-    }
-    else if (received.start)
-        agent.shut_up = false;
-    convo.inMessageTimer = null;
-    runDetached(agent.handleMessage(sender, message), `Failed to handle queued conversation message from ${sender}`);
-}
-
 function _tagMessage(message) {
     return "(FROM OTHER BOT)"+message;
-}
-
-async function _resumeSelfPrompter() {
-    await new Promise(resolve => setTimeout(resolve, 5000));
-    if (agent.self_prompter.isPaused() && !convoManager.inConversation()) {
-        agent.self_prompter.start();
-    }
 }
