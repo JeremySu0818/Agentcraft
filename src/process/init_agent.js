@@ -1,59 +1,39 @@
-import { serverProxy } from '../agent/mindserver_proxy.js';
-import yargs from 'yargs';
+import { parseArgs } from 'node:util';
+import { MindServerProxy } from '../agent/mindserver_proxy.js';
+import { setSettings } from '../agent/settings.js';
 
-const args = process.argv.slice(2);
-if (args.length < 1) {
-    console.log('Usage: node init_agent.js -n <agent_name> -p <port> -l <load_memory> -m <init_message> -c <count_id>');
-    process.exit(1);
-}
-
-const argv = yargs(args)
-    .option('name', {
-        alias: 'n',
-        type: 'string',
-        description: 'name of agent'
-    })
-    .option('load_memory', {
-        alias: 'l',
-        type: 'boolean',
-        description: 'load agent memory from file on startup'
-    })
-    .option('init_message', {
-        alias: 'm',
-        type: 'string',
-        description: 'automatically prompt the agent on startup'
-    })
-    .option('count_id', {
-        alias: 'c',
-        type: 'number',
-        default: 0,
-        description: 'identifying count for multi-agent scenarios',
-    })
-    .option('port', {
-        alias: 'p',
-        type: 'number',
-        description: 'port of mindserver'
-    })
-    .argv;
-
-await (async () => {
+const {values} = parseArgs({options:{
+    n:{type:'string'}, p:{type:'string'}, c:{type:'string'},
+    l:{type:'boolean'}, init_message:{type:'string'}
+}});
+const serverProxy = new MindServerProxy();
+let agent;
+async function stop() {
     try {
-        console.log('Connecting to MindServer');
-        await serverProxy.connect(argv.name, argv.port);
-
-        // Import Agent only after connect() has received this process's settings.
-        // Agent's dependency graph includes modules that read settings at module
-        // initialization time.
-        const { Agent } = await import('../agent/agent.js');
-
-        console.log('Starting agent');
-        const agent = new Agent();
-        serverProxy.setAgent(agent);
-        await agent.start(argv.load_memory, argv.init_message, argv.count_id);
+        agent?.agentSystem?.autonomy?.close();
+        agent?.prompter?.cancelPending?.();
+        await agent?.actions?.stop?.();
+        await agent?.history?.save();
+        await agent?.vision_interpreter?.camera?.close();
+        agent?.bot?.quit();
+        process.exit(0);
     } catch (error) {
-        console.error('Failed to start agent process:');
-        console.error(error.message);
-        console.error(error.stack);
+        console.error(error);
         process.exit(1);
     }
-})();
+}
+process.once('SIGTERM', stop);
+process.once('SIGINT', stop);
+try {
+    const settings = await serverProxy.connect(values.n, Number(values.p));
+    setSettings(settings,{lock:true});
+    const [{Agent}, {getFullState}] = await Promise.all([
+        import('../agent/agent.js'), import('../agent/library/full_state.js')
+    ]);
+    agent = new Agent(serverProxy);
+    serverProxy.attach(agent, getFullState);
+    await agent.start(values.l,values.init_message,Number(values.c));
+} catch (error) {
+    console.error(error);
+    process.exit(1);
+}

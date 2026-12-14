@@ -1,88 +1,53 @@
-import { spawn } from 'child_process';
-import { fileURLToPath } from 'url';
-import { logoutAgent } from '../mindcraft/mindserver.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
 
-const init_agent_path = fileURLToPath(new URL('./init_agent.js', import.meta.url));
+const worker = fileURLToPath(new URL('./init_agent.js', import.meta.url));
 
 export class AgentProcess {
-    constructor(name, port, process_token) {
+    constructor(name, port, token, {env, onExit, log}) {
         this.name = name;
         this.port = port;
-        this.process_token = process_token;
+        this.process_token = token;
+        this.env = env;
+        this.onExit = onExit;
+        this.log = log;
     }
 
-    start(load_memory=false, init_message=null, count_id=0) {
-        this.count_id = count_id;
-        this.running = true;
-
-        let args = [init_agent_path, this.name];
-        args.push('-n', this.name);
-        args.push('-c', count_id);
-        if (load_memory)
-            args.push('-l', load_memory);
-        if (init_message)
-            args.push('-m', init_message);
-        args.push('-p', this.port);
-
-        const agentEnv = { ...process.env, MINDCRAFT_AGENT_TOKEN: this.process_token };
-        delete agentEnv.MINDCRAFT_CONTROL_TOKEN;
-        const agentProcess = spawn(process.execPath, args, {
-            stdio: 'inherit',
-            stderr: 'inherit',
-            env: agentEnv,
-        });
-
-        let last_restart = Date.now();
-        agentProcess.on('exit', (code, signal) => {
-            console.log(`Agent process exited with code ${code} and signal ${signal}`);
-            this.running = false;
-            logoutAgent(this.name);
-
-            if (code > 1) {
-                console.log(`Ending task`);
-                process.exit(code);
-            }
-
-            if (code !== 0 && signal !== 'SIGINT') {
-                // agent must run for at least 10 seconds before restarting
-                if (Date.now() - last_restart < 10000) {
-                    console.error(`Agent process exited too quickly and will not be restarted.`);
-                    return;
-                }
-                console.log('Restarting agent...');
-                this.start(true, 'Agent process restarted.', count_id, this.port);
-                last_restart = Date.now();
-            }
-        });
-
-        agentProcess.on('error', (err) => {
-            console.error('Agent process error:', err);
-        });
-
-        this.process = agentProcess;
+    start(restore, message, index) {
+        if (this.child) throw new Error('running');
+        const env = {...process.env, ...this.env, MINDCRAFT_AGENT_TOKEN:this.process_token};
+        for (const key of Object.keys(env)) {
+            if (Object.hasOwn(this.env,'OPENAI_API_KEY') && !Object.hasOwn(this.env,key) &&
+                (key === 'AGENTCRAFT_KEYS_FILE' || key.endsWith('_API_KEY') || key.endsWith('_TOKEN') && key !== 'MINDCRAFT_AGENT_TOKEN')) delete env[key];
+            if (key.startsWith('AGENTCRAFT_KEY_') || ['MINDCRAFT_CONTROL_TOKEN','SETTINGS_JSON','AGENTCRAFT_CONFIG'].includes(key)) delete env[key];
+        }
+        const args = [worker, '-n', this.name, '-p', String(this.port), '-c', String(index)];
+        if (restore) args.push('-l');
+        if (message) args.push('--init_message=' + message);
+        const child = spawn(process.execPath, args, {env, stdio:['ignore','pipe','pipe']});
+        this.child = child;
+        this.stopping = false;
+        const began = Date.now();
+        for (const input of [child.stdout, child.stderr]) {
+            createInterface({input}).on('line', line => this.log(line));
+        }
+        child.on('error', err => this.log(err.message));
+        this.done = new Promise(resolve => child.once('close', (code, signal) => {
+            this.child = null;
+            clearTimeout(this.killTimer);
+            resolve();
+            this.onExit({code, signal, stopped:this.stopping, uptime:Date.now() - began});
+        }));
     }
 
     stop() {
-        if (!this.running) return;
-        this.process.kill('SIGINT');
-    }
-
-    forceRestart() {
-        if (this.running && this.process && !this.process.killed) {
-            console.log(`Agent process for ${this.name} is still running. Attempting to force restart.`);
-
-            const restartTimeout = setTimeout(() => {
-                console.warn(`Agent ${this.name} did not stop in time. It might be stuck.`);
-            }, 5000); // 5 seconds to exit
-
-            this.process.once('exit', () => {
-                 clearTimeout(restartTimeout);
-                 console.log(`Stopped hanging agent ${this.name}. Now restarting.`);
-                 this.start(true, 'Agent process restarted.', this.count_id);
-            });
-            this.stop(); // sends SIGINT
-        } else {
-             this.start(true, 'Agent process restarted.', this.count_id);
+        if (this.child && !this.stopping) {
+            this.stopping = true;
+            const child = this.child;
+            child.kill('SIGTERM');
+            this.killTimer = setTimeout(() => child.kill('SIGKILL'), 8000);
         }
+        return this.done;
     }
 }

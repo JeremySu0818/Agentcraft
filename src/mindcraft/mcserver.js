@@ -1,4 +1,5 @@
 import net from 'net';
+import {translate} from './public/i18n.js';
 import { resolveSrv } from 'dns/promises';
 import mc from 'minecraft-protocol';
 
@@ -169,11 +170,10 @@ export async function findServers(ip, earlyExit = false, timeout = 100, options 
  * @param {string} version - The version to search for.
  * @returns {Promise<Object>} - A Promise that resolves to the server info object.
  */
-export async function getServer(host, port, version) {
+export async function getServer(host, port, version, language = 'en') {
     let server = null;
 
     if (port == -1) {
-        console.log(`No port provided. Searching for LAN server on host ${host}...`);
         const servers = await findServers(host, true);
         if (servers.length > 0)
             server = servers[0];
@@ -182,11 +182,11 @@ export async function getServer(host, port, version) {
             throw new Error('No server found on LAN.');
     }
     else {
-        server = await serverInfo(host, port, 1000, true);
+        server = await serverInfo(host, port, 5000);
     }
 
     if (server == null)
-        throw new Error(`MC server not found. (Host: ${host}, Port: ${port}) Check the host and port in settings.js, and ensure the server is running and open to public or LAN.`);
+        throw new Error(`MC server not found. (Host: ${host}, Port: ${port}) Check the host and port in Agentcraft, and ensure the server is running and open to public or LAN.`);
 
     const serverString = `(Host: ${server.host}, Port: ${server.port}, Version: ${server.version})`;
     const serverVersion = version === 'auto' ? server.version : version;
@@ -202,15 +202,10 @@ export async function getServer(host, port, version) {
         throw new Error(`MC server was found ${serverString}, but version is unsupported. Supported versions are: ${mc.supportedVersions.join(', ')}.`);
     else if (version !== 'auto' && server.version !== version) {
         if (isSupported(server.version)) {
-            throw new Error(`MC server was found ${serverString}, but version is incorrect. Expected ${version}, but found ${server.version}. Check the server version in settings.js.`);
+            throw new Error(`MC server was found ${serverString}, but version is incorrect. Expected ${version}, but found ${server.version}. Check the server version in Agentcraft.`);
         }
-        const reason = server.version
-            ? 'reports a version this client cannot speak directly, which can happen behind a protocol-translating proxy'
-            : 'does not advertise a Minecraft version';
-        console.warn(`MC server was found ${serverString}, but ${reason}. Using configured version ${version}.`);
+        console.warn(translate(language,'proxyVersion'),version,server.version ?? '?');
     }
-    else
-        console.log(`MC server found. ${serverString}`);
 
     return server;
 }

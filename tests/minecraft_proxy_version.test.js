@@ -4,8 +4,7 @@ import test from 'node:test';
 import mc from 'minecraft-protocol';
 import { io } from 'socket.io-client';
 import { getServer } from '../src/mindcraft/mcserver.js';
-import { getIO, getServer as getMindServer } from '../src/mindcraft/mindserver.js';
-import { createAgent, destroyAgent, getAgentProcess, init } from '../src/mindcraft/mindcraft.js';
+import { init } from '../src/mindcraft/mindcraft.js';
 import { AgentProcess } from '../src/process/agent_process.js';
 
 test('proxy ping metadata does not override the explicit client version', { timeout: 10000 }, async t => {
@@ -41,15 +40,15 @@ test('proxy ping metadata does not override the explicit client version', { time
 
     advertised = '26.4';
     assert.equal((await getServer(host, port, '1.21.11')).version, '26.4');
-    await init(false, 0, false);
-    t.after(() => new Promise(resolve => getIO().close(resolve)));
+    const supervisor = await init(false, 0, false);
+    t.after(() => supervisor.shutdown());
     t.mock.method(AgentProcess.prototype, 'start', () => {});
     const name = 'ProxyTester';
-    const agent = await createAgent({ host, port, minecraft_version: '1.21.11', profile: { name } });
-    t.after(() => destroyAgent(name));
+    const agent = await supervisor.createAgent({ host, port, minecraft_version: '1.21.11', profile: { name } });
+    t.after(() => supervisor.remove(name));
     assert.equal(agent.success, true);
-    const client = io('http://127.0.0.1:' + getMindServer().address().port, {
-        auth: { agentToken: getAgentProcess(name).process_token },
+    const client = io('http://127.0.0.1:' + supervisor.server.address().port, {
+        auth: { agentToken: supervisor.agents.get(name).process.process_token },
         reconnection: false,
     });
     t.after(() => client.close());

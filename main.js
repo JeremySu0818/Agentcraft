@@ -1,112 +1,95 @@
-import * as Mindcraft from './src/mindcraft/mindcraft.js';
-import settings from './settings.js';
-import yargs from 'yargs';
-import { hideBin } from 'yargs/helpers';
-import { readFileSync } from 'fs';
+#!/usr/bin/env node
+import { parseArgs } from 'node:util';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Workspace, validateSettings } from './src/config/workspace.js';
 import { parseBooleanEnv, parseIntegerEnv, parseJsonEnv, parseJsonObjectEnv } from './src/utils/env.js';
-import { andyKeyWarning } from './src/models/andy.js';
+import { translate, errorText } from './src/mindcraft/public/i18n.js';
+import { diagnose, unattended, wizard } from './src/cli/setup.js';
+import { Supervisor } from './src/mindcraft/mindcraft.js';
+import manifest from './package.json' with {type:'json'};
 
-function parseArguments() {
-    return yargs(hideBin(process.argv))
-        .option('profiles', {
-            type: 'array',
-            describe: 'List of agent profile paths',
-        })
-        .option('task_path', {
-            type: 'string',
-            describe: 'Path to task file to execute'
-        })
-        .option('task_id', {
-            type: 'string',
-            describe: 'Task ID to execute'
-        })
-        .help()
-        .alias('help', 'h')
-        .parse();
-}
-const args = parseArguments();
-if (args.profiles) {
-    settings.profiles = args.profiles;
-}
-if (args.task_path) {
-    let tasks = JSON.parse(readFileSync(args.task_path, 'utf8'));
-    if (args.task_id) {
-        settings.task = tasks[args.task_id];
-        settings.task.task_id = args.task_id;
+const string = {type:'string'}, bool = {type:'boolean'};
+let locale = 'en';
+const t = key => translate(locale,key);
+async function run() {
+    const {values:v, positionals} = parseArgs({allowPositionals:true,options:{
+        help:{...bool,short:'h'},version:{...bool,short:'v'},home:string,language:string,
+        config:string,'non-interactive':bool,offline:bool,'install-browser':bool,
+        profiles:{...string,multiple:true},task_path:string,task_id:string
+    }});
+    if (v.version) return console.log(manifest.version);
+    if (v.home) process.env.AGENTCRAFT_HOME = resolve(v.home);
+    const workspace = new Workspace();
+    const config = workspace.load();
+    locale = config.settings.ui_language;
+    if (v.help) return console.log('Agentcraft '+manifest.version+' · '+t('help')+'\n'+
+        'agentcraft setup [--non-interactive --config FILE|-] [--offline] [--install-browser]\n'+
+        'agentcraft start [--home DIR] [--profiles FILE ...] [--task_path FILE --task_id ID]\n'+
+        'agentcraft doctor [--offline] [--install-browser]\nagentcraft language en|zh-TW|zh-CN|ja');
+    const command = v.profiles && positionals[0] !== 'start' ? 'start' : positionals.shift() || 'start';
+    const options = {...v, install:v['install-browser']};
+    if (command === 'setup') {
+        if (v.config || v['non-interactive'] || process.env.AGENTCRAFT_CONFIG) {
+            const saved = await unattended(workspace,options);
+            console.log(translate(saved.settings.ui_language,'ready'));
+            return;
+        }
+        if (!process.stdin.isTTY) throw new Error('agentcraft setup --non-interactive --config FILE');
+        return wizard(workspace);
     }
-    else {
-        throw new Error('task_id is required when task_path is provided');
+    if (command === 'language') {
+        const language = positionals.shift();
+        if (!language) return console.log(locale);
+        config.settings.ui_language = language;
+        workspace.save(config);
+        return console.log(translate(language,'saved'));
     }
-}
-
-// Parse the individual environment overrides with explicit types. Apply them
-// before SETTINGS_JSON to preserve the repository's existing precedence: the
-// bulk SETTINGS_JSON object remains the final environment-level override.
-const explicitEnvOverrides = {};
-if (process.env.MINECRAFT_PORT !== undefined) {
-    explicitEnvOverrides.port = parseIntegerEnv(process.env.MINECRAFT_PORT, 'MINECRAFT_PORT', { min: -1, max: 65535 });
-}
-if (process.env.MINDSERVER_PORT !== undefined) {
-    explicitEnvOverrides.mindserver_port = parseIntegerEnv(process.env.MINDSERVER_PORT, 'MINDSERVER_PORT', { min: 1, max: 65535 });
-}
-if (process.env.PROFILES !== undefined) {
-    const profiles = parseJsonEnv(process.env.PROFILES, 'PROFILES');
-    if (!Array.isArray(profiles)) {
-        throw new Error('PROFILES must be a JSON array.');
+    if (command === 'doctor') {
+        await diagnose(workspace,config,options);
+        return console.log('✓ Agentcraft', manifest.version, workspace.root);
     }
-    if (profiles.length > 0) {
-        explicitEnvOverrides.profiles = profiles;
-    }
-}
-if (process.env.INSECURE_CODING !== undefined) {
-    explicitEnvOverrides.allow_insecure_coding = parseBooleanEnv(process.env.INSECURE_CODING, 'INSECURE_CODING');
-}
-if (process.env.BLOCKED_ACTIONS !== undefined) {
-    const blockedActions = parseJsonEnv(process.env.BLOCKED_ACTIONS, 'BLOCKED_ACTIONS');
-    if (!Array.isArray(blockedActions)) {
-        throw new Error('BLOCKED_ACTIONS must be a JSON array.');
-    }
-    explicitEnvOverrides.blocked_actions = blockedActions;
-}
-if (process.env.MAX_MESSAGES !== undefined) {
-    explicitEnvOverrides.max_messages = parseIntegerEnv(process.env.MAX_MESSAGES, 'MAX_MESSAGES', { min: 1 });
-}
-if (process.env.NUM_EXAMPLES !== undefined) {
-    explicitEnvOverrides.num_examples = parseIntegerEnv(process.env.NUM_EXAMPLES, 'NUM_EXAMPLES', { min: 0 });
-}
-if (process.env.LOG_ALL !== undefined) {
-    explicitEnvOverrides.log_all_prompts = parseBooleanEnv(process.env.LOG_ALL, 'LOG_ALL');
-}
-Object.assign(settings, explicitEnvOverrides);
-
-if (process.env.SETTINGS_JSON !== undefined) {
+    if (command !== 'start' || (!v.profiles && positionals.length)) throw new Error('agentcraft --help');
+    const profiles = v.profiles ? [...v.profiles,...positionals] : process.env.PROFILES && parseJsonEnv(process.env.PROFILES,'PROFILES');
+    const supervisor = profiles ? new Supervisor() : new Supervisor(workspace, config);
+    for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => void supervisor.shutdown());
     try {
-        Object.assign(settings, parseJsonObjectEnv(process.env.SETTINGS_JSON, 'SETTINGS_JSON'));
-    } catch (err) {
-        // Preserve the previous startup behavior for a malformed bulk override:
-        // report it, then continue with the individually parsed environment values.
-        console.error('Failed to parse environment variable for SETTINGS_JSON:', err);
+        if (profiles) {
+            const settings = {...config.settings,profiles};
+            for (const [key,env,parse] of [
+                ['port','MINECRAFT_PORT',parseIntegerEnv],['mindserver_port','MINDSERVER_PORT',parseIntegerEnv],
+                ['allow_insecure_coding','INSECURE_CODING',parseBooleanEnv],['blocked_actions','BLOCKED_ACTIONS',parseJsonEnv],
+                ['max_messages','MAX_MESSAGES',parseIntegerEnv],['num_examples','NUM_EXAMPLES',parseIntegerEnv],
+                ['log_all_prompts','LOG_ALL',parseBooleanEnv]
+            ]) if (process.env[env] !== undefined) settings[key] = parse(process.env[env],env);
+            if (v.task_path) {
+                const task = JSON.parse(readFileSync(v.task_path,'utf8'))[v.task_id];
+                if (!task) throw new Error('task_id');
+                settings.task = {...task,task_id:v.task_id};
+            }
+            if (process.env.SETTINGS_JSON) Object.assign(settings,parseJsonObjectEnv(process.env.SETTINGS_JSON,'SETTINGS_JSON'));
+            validateSettings(settings);
+            const files = settings.profiles.map(file => JSON.parse(readFileSync(file,'utf8')));
+            const {andyKeyWarning} = await import('./src/models/andy.js');
+            const warning = andyKeyWarning(files);
+            if (warning) console.warn(warning);
+            await supervisor.listen(settings.mindserver_port,settings.auto_open_ui);
+            for (const profile of files) {
+                const result = await supervisor.createAgent({...settings, profile});
+                if (!result.success) throw new Error(result.error);
+            }
+        } else {
+            if (!config.revision) throw new Error('missing');
+            if (process.env.SETTINGS_JSON || v.task_path) throw new Error('Use --profiles or agentcraft setup --config');
+            await supervisor.listen(config.settings.mindserver_port,config.settings.auto_open_ui);
+        }
+    } catch (error) {
+        if (supervisor.io) await supervisor.shutdown();
+        throw error;
     }
 }
-
-const loadedProfiles = [];
-for (const profile of Array.isArray(settings.profiles) ? settings.profiles : []) {
-    try {
-        loadedProfiles.push(JSON.parse(readFileSync(profile, 'utf8')));
-    } catch {
-        // createAgent below reports a profile that cannot be read.
-    }
-}
-const andyWarning = andyKeyWarning(loadedProfiles);
-if (andyWarning) console.warn(andyWarning);
-
-await Mindcraft.init(false, settings.mindserver_port, settings.auto_open_ui);
-
-for (let profile of settings.profiles) {
-    const profile_json = JSON.parse(readFileSync(profile, 'utf8'));
-    settings.profile = profile_json;
-    const result = await Mindcraft.createAgent(settings);
-    if (!result.success) {
-        console.error(`Failed to create agent ${profile_json.name}: ${result.error}`);
-    }
-}
+run().catch(error => {
+    locale = error.language || locale;
+    console.error(t('error') + ' · ' + errorText(locale,error.message));
+    process.exitCode = 1;
+});

@@ -7,7 +7,7 @@
     "minecraft_version": {
         "type": "string",
         "description": "The version of Minecraft to use. Set to 'auto' to automatically detect the version.",
-        "default": "auto"
+        "default": "26.3"
     },
     "host": {
         "type": "string",
@@ -17,12 +17,19 @@
     "port": {
         "type": "number",
         "description": "The minecraft server port to connect to. -1 for auto-detect.",
-        "default": 55916
+        "default": 25565,
+        "min": 1,
+        "max": 65535,
+        "also": [
+            -1
+        ]
     },
     "mindserver_port": {
         "type": "number",
         "description": "Port for the MindServer that manages agents and hosts the UI.",
-        "default": 8080
+        "default": 8080,
+        "min": 1,
+        "max": 65535
     },
     "auto_open_ui": {
         "type": "boolean",
@@ -41,7 +48,7 @@
     "base_profile": {
         "type": "string",
         "description": "Allowed values: survival, assistant, creative, god_mode. Each has fine tuned settings for different game modes.",
-        "default": "survival",
+        "default": "assistant",
         "options": [
             "survival",
             "assistant",
@@ -52,9 +59,7 @@
     "profiles": {
         "type": "array",
         "description": "Profile files to load. Individual profiles override the base profile and settings.",
-        "default": [
-            "./andy.json"
-        ]
+        "default": []
     },
     "andy_data_sharing": {
         "type": "boolean",
@@ -71,7 +76,7 @@
     "init_message": {
         "type": "string",
         "description": "The initial message to send to the bot",
-        "default": "Respond with hello world and your name"
+        "default": ""
     },
     "only_chat_with": {
         "type": "array",
@@ -96,7 +101,7 @@
     "building_tools": {
         "type": "boolean",
         "description": "Enable building inspections, explicit block-state placement and physical walking verification independently of native vision; profiles may override this.",
-        "default": false
+        "default": true
     },
     "native_vision": {
         "type": "boolean",
@@ -106,27 +111,52 @@
     "max_context_building_inspections": {
         "type": "number",
         "description": "Full recent building inspections attached per active tool request (integer 0-20); profiles can override this.",
-        "default": 2
+        "default": 2,
+        "min": 0,
+        "max": 20
     },
     "max_context_images": {
         "type": "number",
         "description": "Maximum recent images in a native tool conversation (0-8); also controls screenshot retention when native vision is enabled. Profiles can override this.",
-        "default": 4
+        "default": 4,
+        "min": 0,
+        "max": 8
     },
     "vision_image_width": {
         "type": "number",
         "description": "Screenshot width in pixels (128-1600); profiles can override this.",
-        "default": 800
+        "default": 800,
+        "min": 128,
+        "max": 1600
     },
     "vision_image_height": {
         "type": "number",
         "description": "Screenshot height in pixels (128-1024); profiles can override this.",
-        "default": 512
+        "default": 512,
+        "min": 128,
+        "max": 1024
     },
     "vision_image_quality": {
         "type": "number",
         "description": "Screenshot JPEG quality (1-100); profiles can override this.",
-        "default": 85
+        "default": 85,
+        "min": 1,
+        "max": 100
+    },
+    "fair_play": {
+        "type": "string",
+        "default": "off",
+        "options": [
+            "strict",
+            "custom",
+            "off"
+        ],
+        "description": "Fair play: the bot knows only what a survival player could see. strict = every rule on; custom = strict, loosened by fair_play_custom; off = stock behavior. See docs/fair-play.md."
+    },
+    "fair_play_custom": {
+        "type": "object",
+        "default": {},
+        "description": "With fair_play set to custom: the rules to loosen, for example {\"ores_through_walls\": true}. The full list is in docs/fair-play.md."
     },
     "blocked_actions": {
         "type": "array",
@@ -146,12 +176,14 @@
     "max_messages": {
         "type": "number",
         "description": "Maximum number of recent messages to keep in context for LLM",
-        "default": 15
+        "default": 15,
+        "min": 1
     },
     "num_examples": {
         "type": "number",
         "description": "Number of examples to select to help prompt better LLM responses",
-        "default": 2
+        "default": 2,
+        "min": 0
     },
     "max_commands": {
         "type": "number",
@@ -223,7 +255,8 @@
     "block_place_delay": {
         "type": "number",
         "description": "Delay in milliseconds between block placements when using native actions.",
-        "default": 0
+        "default": 0,
+        "min": 0
     },
     "task": {
         "type": "object",
@@ -233,7 +266,8 @@
     "spawn_timeout": {
         "type": "number",
         "description": "Number of seconds allowed for the bot to spawn before throwing an error. Increase when spawning takes a while.",
-        "default": 30
+        "default": 30,
+        "min": 1
     },
     "use_function_calling": {
         "type": "boolean",
@@ -282,17 +316,20 @@
     "brain_check_in_seconds": {
         "type": "number",
         "default": 60,
-        "description": "Seconds between supervision checks during active work; zero disables timed checks."
+        "description": "Seconds between supervision checks during active work; zero disables timed checks.",
+        "min": 0
     },
     "request_timeout_seconds": {
         "type": "number",
         "default": 120,
-        "description": "Maximum duration of a native model request."
+        "description": "Maximum duration of a native model request.",
+        "min": 1
     },
     "max_tool_calls_per_response": {
         "type": "number",
         "default": 12,
-        "description": "Maximum calls executed from a single response."
+        "description": "Maximum calls executed from a single response.",
+        "min": 1
     },
     "tool_narration": {
         "type": "string",
@@ -307,12 +344,14 @@
     "tool_narration_every": {
         "type": "number",
         "default": 3,
-        "description": "Completed tool calls per periodic update; used only in periodic mode."
+        "description": "Completed tool calls per periodic update; used only in periodic mode.",
+        "min": 1
     },
     "tool_narration_max_silence_seconds": {
         "type": "number",
         "default": 30,
-        "description": "Maximum silence during active work in periodic mode."
+        "description": "Maximum silence during active work in periodic mode.",
+        "min": 1
     },
     "model_selection": {
         "type": "object",
@@ -349,7 +388,7 @@
     },
     "model_pricing": {
         "type": "object",
-        "default": {},
+        "default": null,
         "description": "Optional input_per_million, output_per_million, cached_input_per_million, cache_write_per_million USD pricing when usage has no cost."
     },
     "cartography_enabled": {
@@ -424,6 +463,21 @@
     "topography_perception_timeout_ms": {
         "type": "number",
         "default": 1500,
-        "description": "Timeout in milliseconds for one perception request."
+        "description": "Timeout in milliseconds for one perception request.",
+        "min": 1
+    },
+    "ui_language": {
+        "type": "string",
+        "default": "en",
+        "options": [
+            "en",
+            "zh-TW",
+            "zh-CN",
+            "ja"
+        ]
+    },
+    "web_enabled": {
+        "type": "boolean",
+        "default": true
     }
 }
