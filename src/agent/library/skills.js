@@ -1,13 +1,14 @@
+import {bestFood,consumeItem} from './food.js';
 import * as mc from "../../utils/mcdata.js";
 import * as world from "./world.js";
 import { collectBlocks } from './mining.js';
 import { assertActionOwner, actionContext, onActionCleanup, cancellable } from '../action_context.js';
 import pf from 'mineflayer-pathfinder';
 import Vec3 from 'vec3';
-import settings from "../../../settings.js";
+import settings from "../settings.js";
+import defaults from "../../../settings.js";
 
-const blockPlaceDelay = settings.block_place_delay == null ? 0 : settings.block_place_delay;
-const useDelay = blockPlaceDelay > 0;
+const placeDelay = () => settings.block_place_delay ?? defaults.block_place_delay;
 
 export function log(bot, message) {
     if (actionContext(bot)?.signal.aborted) {
@@ -397,7 +398,8 @@ export async function attackEntity(bot, entity, kill=true) {
      * Attack mob of the given type.
      * @param {MinecraftBot} bot, reference to the minecraft bot.
      * @param {Entity} entity, the entity to attack.
-     * @returns {Promise<boolean>} true if the entity was attacked, false if interrupted
+     * @returns {Promise<boolean>} true if the entity was attacked, false if interrupted, or if the bot lost
+     *   sight of it before it saw it die
      * @example
      * await skills.attackEntity(bot, entity);
      **/
@@ -414,15 +416,33 @@ export async function attackEntity(bot, entity, kill=true) {
         await bot.attack(entity);
     }
     else {
+        // Whether the bot knows of the mob (null when it doesn't), and if so whether it is the live mob in view
+        // (true) or a stand-in for one that just slipped out of view (false). By id: a provider may hand out a
+        // stand-in.
+        const inView = () => {
+            const known = world.getNearbyEntities(bot, 24).find(e => e.id === entity.id);
+            return known === undefined ? null : known === bot.entities[entity.id];
+        };
+        let seen = inView() === true;
         bot.pvp.attack(entity);
-        while (world.getNearbyEntities(bot, 24).includes(entity)) {
+        for (let now = inView(); now !== null; now = inView()) {
+            seen = now;
             await new Promise(resolve => setTimeout(resolve, 1000));
             if (bot.interrupt_code) {
                 bot.pvp.stop();
                 return false;
             }
         }
-        log(bot, `Successfully killed ${entity.username || entity.name}.`); // a player by name, not as "player"
+        // The fight ends here either way, so the bot doesn't go on chasing a mob it can't see.
+        await bot.pvp.stop();
+        const name = entity.username || entity.name; // a player by name, not as "player"
+        // Killed: the server stopped tracking it while the bot was watching. Still tracked, or gone while out
+        // of view (or out of range), it may well be alive.
+        if (!seen || bot.entities[entity.id]) {
+            log(bot, `Lost sight of ${name}; it may still be alive.`);
+            return false;
+        }
+        log(bot, `Successfully killed ${name}.`);
         await pickupNearbyItems(bot);
         return true;
     }
@@ -611,8 +631,8 @@ export async function pickupNearbyItems(bot, allowDig=false) {
         const approaches = new Map();
         while (Date.now() < deadline && !bot.interrupt_code) {
             assertActionOwner(bot);
-            const nearest = bot.nearestEntity(entity => entity.name === 'item' &&
-                bot.entity.position.distanceTo(entity.position) < 8 && (attempts.get(entity.id) || 0) < 2);
+            const nearest = world.getNearestEntityWhere(bot, entity => entity.name === 'item' &&
+                (attempts.get(entity.id) || 0) < 2, 8);
             if (!nearest) break;
             const tries = attempts.get(nearest.id) || 0;
             attempts.set(nearest.id, tries + 1);
@@ -657,7 +677,7 @@ export async function breakBlockAt(bot, x, y, z) {
     let block = bot.blockAt(Vec3(x, y, z));
     if (block.name !== 'air' && block.name !== 'water' && block.name !== 'lava') {
         if (bot.modes.isOn('cheat')) {
-            if (useDelay) { await new Promise(resolve => setTimeout(resolve, blockPlaceDelay)); }
+            if (placeDelay() > 0) await new Promise(resolve => setTimeout(resolve, placeDelay()));
             let msg = '/setblock ' + Math.floor(x) + ' ' + Math.floor(y) + ' ' + Math.floor(z) + ' air';
             bot.chat(msg);
             log(bot, `Used /setblock to break block at ${x}, ${y}, ${z}.`);
@@ -691,10 +711,14 @@ export async function breakBlockAt(bot, x, y, z) {
 }
 
 
+// A torch, sign, banner, head or coral fan placed against a wall becomes its
+// wall variant: oak_sign -> oak_wall_sign, soul_torch -> soul_wall_torch,
+// oak_hanging_sign -> oak_wall_hanging_sign, tube_coral_fan -> tube_coral_wall_fan.
+const wallVariant = name => name?.replace(/(^|_)(torch|hanging_sign|sign|banner|skull|head|fan)$/, '$1wall_$2');
+
 export const placementMatches = (actual, expected) => actual === expected ||
     (actual === 'grass_block' && expected === 'dirt') ||
-    (actual === 'wall_torch' && expected === 'torch') ||
-    (actual === 'redstone_wall_torch' && expected === 'redstone_torch');
+    (actual != null && actual !== expected && actual === wallVariant(expected));
 
 export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dontCheat=false, desiredProperties={}) {
     assertActionOwner(bot);
@@ -722,13 +746,15 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
     }
 
     if (bot.modes.isOn('cheat') && !dontCheat) {
+        // The inventory holds redstone; /setblock places redstone_wire.
         if (bot.restrict_to_inventory) {
-            let block = bot.inventory.findInventoryItem(blockType);
+            let block = bot.inventory.findInventoryItem(mc.placingItemName(blockType));
             if (!block) {
                 log(bot, `Cannot place ${blockType}, you are restricted to your current inventory.`);
                 return false;
             }
         }
+        blockType = mc.placedBlockName(blockType);
 
         // invert the facing direction
         let face = placeOn === 'north' ? 'south' : placeOn === 'south' ? 'north' : placeOn === 'east' ? 'west' : 'east';
@@ -756,15 +782,15 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         if (blockType.includes('stairs')) {
             blockType += `[facing=${face}]`;
         }
-        if (useDelay) { await new Promise(resolve => setTimeout(resolve, blockPlaceDelay)); }
+        if (placeDelay() > 0) await new Promise(resolve => setTimeout(resolve, placeDelay()));
         let msg = '/setblock ' + Math.floor(x) + ' ' + Math.floor(y) + ' ' + Math.floor(z) + ' ' + blockType;
         bot.chat(msg);
         if (blockType.endsWith('_door')) {
-            if (useDelay) { await new Promise(resolve => setTimeout(resolve, blockPlaceDelay)); }
+            if (placeDelay() > 0) await new Promise(resolve => setTimeout(resolve, placeDelay()));
             bot.chat('/setblock ' + Math.floor(x) + ' ' + Math.floor(y+1) + ' ' + Math.floor(z) + ' ' + blockType + '[half=upper]');
         }
         if (blockType.endsWith('_bed')) {
-            if (useDelay) { await new Promise(resolve => setTimeout(resolve, blockPlaceDelay)); }
+            if (placeDelay() > 0) await new Promise(resolve => setTimeout(resolve, placeDelay()));
             bot.chat('/setblock ' + Math.floor(x) + ' ' + Math.floor(y) + ' ' + Math.floor(z-1) + ' ' + blockType + '[part=head]');
         }
         log(bot, `Used /setblock to place ${blockType} at ${target_dest}.`);
@@ -784,15 +810,7 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         return true;
     }
 
-    let item_name = blockType;
-    if (item_name == "redstone_wire")
-        item_name = "redstone";
-    else if (item_name === 'water') {
-        item_name = 'water_bucket';
-    }
-    else if (item_name === 'lava') {
-        item_name = 'lava_bucket';
-    }
+    let item_name = mc.placingItemName(blockType);
     let block_item = bot.inventory.findInventoryItem(item_name);
     if (!block_item && bot.game.gameMode === 'creative' && !bot.restrict_to_inventory) {
         await bot.creative.setInventorySlot(36, mc.makeItem(item_name, 1)); // 36 is first hotbar slot
@@ -861,7 +879,7 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         if (clickableSide && !preferredDirs.has(d) && clickableSide.preferred) break;
         const block = bot.blockAt(target_dest.plus(d));
         if (!block || empty_blocks.includes(block.name)) continue;
-        const side = { buildOffBlock: block, faceVec: new Vec3(-d.x, -d.y, -d.z) };
+        const side = { buildOffBlock: block, faceVec: new Vec3(-d.x, -d.y, -d.z) }; // invert
         if (!mc.actsWhenClicked(block.name)) {
             ({ buildOffBlock, faceVec } = side);
             break;
@@ -904,7 +922,9 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
     // will throw error if an entity is in the way, and sometimes even if the block was placed
     try {
         if (item_name.includes('bucket')) {
-            await useToolOnBlock(bot, item_name, buildOffBlock);
+            if (!await useToolOnBlock(bot, item_name, buildOffBlock)) return false;
+            log(bot, `Placed ${blockType} at ${target_dest}.`);
+            return true;
         }
         else {
             await bot.equip(block_item, 'hand');
@@ -916,16 +936,23 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
                 if (yaw !== undefined) await bot.look(yaw, 0, false);
                 else await bot.lookAt(buildOffBlock.position.offset(0.5, 0.5, 0.5));
             } else await bot.lookAt(buildOffBlock.position.offset(0.5, 0.5, 0.5));
-            // Preserve upstream's sneak-before-click behavior for interactive supports.
+            // A click on a chest, a table, a door or a bed uses it rather than building off it, so the bot
+            // sneaks for that click, as a player would. The sneak it had before is put back after: a bot
+            // may be sneaking for a reason of its own.
             const wasSneaking = Boolean(bot.getControlState?.('sneak'));
             const sneak = !wasSneaking && mc.actsWhenClicked(buildOffBlock.name);
             try {
                 if (sneak) {
                     bot.setControlState('sneak', true);
+                    // The sneak reaches the server with the next tick; the click must come after it.
                     if (bot.waitForTicks) await bot.waitForTicks(1);
                     else await new Promise(resolve => setTimeout(resolve, 50));
                 }
                 assertActionOwner(bot);
+                // Mineflayer's public placeBlock takes no options. Its internal
+                // _placeBlockWithOptions is the only way to aim the click at the top
+                // or bottom of the face (half) without turning the bot back toward the
+                // block, which would undo the facing set above (forceLook: 'ignore').
                 if (explicitStairs)
                     await bot._placeBlockWithOptions(buildOffBlock, faceVec, {forceLook:'ignore', half:desiredProperties.half, swingArm:'right'});
                 else await bot.placeBlock(buildOffBlock, faceVec);
@@ -1151,17 +1178,12 @@ export async function consume(bot, itemName="") {
      * @example
      * await skills.eat(bot, "apple");
      **/
-    let item, name;
-    if (itemName) {
-        item = bot.inventory.findInventoryItem(itemName);
-        name = itemName;
-    }
+    const item = itemName ? bot.inventory.items().find(i => i.name === itemName) : bestFood(bot);
     if (!item) {
-        log(bot, `You do not have any ${name} to eat.`);
+        log(bot, `You do not have any ${itemName || 'safe food'} to eat.`);
         return false;
     }
-    await bot.equip(item, 'hand');
-    await bot.consume();
+    await consumeItem(bot,item);
     log(bot, `Consumed ${item.name}.`);
     return true;
 }
@@ -1220,7 +1242,8 @@ export async function giveToPlayer(bot, itemType, username, num=1, options={}) {
      **/
     const timeoutMs = options.collectTimeoutMs ?? GIVE_COLLECT_TIMEOUT_MS;
     const pollMs = options.pollMs ?? GIVE_POLL_MS;
-    if (bot.username === username) {
+    // Names in any case, as a player is found by them.
+    if (String(bot.username).toLowerCase() === String(username).toLowerCase()) {
         log(bot, `You cannot give items to yourself.`);
         return false;
     }
@@ -1730,6 +1753,13 @@ export async function followPlayer(bot, username, distance=4) {
 
     while (!bot.interrupt_code) {
         await new Promise(resolve => setTimeout(resolve, 500));
+        // The player as the bot knows them now. Under fair play, out of view they are a stand-in left where
+        // they were last seen; back in view, the live player, whom the follow then goes after.
+        const now = world.getPlayerEntity(bot, username);
+        if (now && now !== player) {
+            player = now;
+            bot.pathfinder.setGoal(new pf.goals.GoalFollow(player, distance), true);
+        }
         // in cheat mode, if the distance is too far, teleport to the player
         const distance_from_player = bot.entity.position.distanceTo(player.position);
 
@@ -1954,11 +1984,12 @@ export async function goToBed(bot) {
         const { part, occupied } = block.getProperties?.() ?? {};
         return part !== 'foot' && occupied !== true;
     };
-    const [loc] = bot.findBlocks({ matching: freeBed, maxDistance: 32, count: 1 });
-    if (!loc) {
+    const [found] = world.getNearestBlocksWhere(bot, freeBed, 32, 1);
+    if (!found) {
         log(bot, `Could not find a bed to sleep in.`);
         return false;
     }
+    const loc = found.position;
     if (!await goToPosition(bot, loc.x, loc.y, loc.z)) {
         log(bot, `Could not reach the bed.`);
         return false;
@@ -2038,6 +2069,12 @@ export async function tillAndSow(bot, x, y, z, seedType=null) {
             return false;
         }
         await bot.activateBlock(block);
+        // The server turns the ground a moment after the click, and a seed sown before then falls on grass.
+        if (!await blockBecomes(bot, pos, b => b?.name === 'farmland')) {
+            log(bot, `Could not till the block at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}: it did not turn to farmland.`);
+            return false;
+        }
+        block = bot.blockAt(pos);
         log(bot, `Tilled block x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`);
     }
     
@@ -2051,7 +2088,21 @@ export async function tillAndSow(bot, x, y, z, seedType=null) {
         }
 
         await bot.activateBlock(block);
+        if (!await blockBecomes(bot, pos.offset(0, 1, 0), b => b && b.name !== 'air')) {
+            log(bot, `Could not plant ${seedType} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}: nothing grew there.`);
+            return false;
+        }
         log(bot, `Planted ${seedType} at x:${x.toFixed(1)}, y:${y.toFixed(1)}, z:${z.toFixed(1)}.`);
+    }
+    return true;
+}
+
+// Waits up to `ms` for the block at `pos` to pass `isDone`, as the server answers a click a moment after it.
+async function blockBecomes(bot, pos, isDone, ms = 1500) {
+    const end = Date.now() + ms;
+    while (!isDone(bot.blockAt(pos))) {
+        if (Date.now() > end) return false;
+        await new Promise(resolve => setTimeout(resolve, 50));
     }
     return true;
 }
@@ -2089,7 +2140,7 @@ export async function activateNearestBlock(bot, type) {
  */
 async function findAndGoToVillager(bot, id) {
     id = id+"";
-    const entity = bot.entities[id];
+    const entity = world.getNearbyEntities(bot, Infinity).find(entity => entity.id + "" === id);
     
     if (!entity) {
         log(bot, `Cannot find villager with id ${id}`);

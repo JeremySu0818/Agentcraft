@@ -1,3 +1,4 @@
+import { worldQueries } from '../library/world_queries.js';
 // Internal buildPortal provisioning. This module has no model-facing tool.
 import {Vec3} from 'vec3';
 import {toolResult,asToolResult} from '../tool_result.js';
@@ -71,12 +72,12 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
     if((stock().obsidian||0)<obsidian&&!picks().length)await runtime.execute('craftRecipe',{recipe_name:'diamond_pickaxe',num:1});
     if((stock().obsidian||0)<obsidian&&!picks().length)return block('Need a usable diamond/netherite pickaxe or materials to craft one.');
     const id=n=>bot.registry.blocksByName[n]?.id;
-    const find=name=>id(name)==null?[]:bot.findBlocks({matching:id(name),maxDistance:radius,count:256});
+    const find=name=>id(name)==null?[]:worldQueries().findBlocks(bot, {matching:id(name),maxDistance:radius,count:256});
     const attempted=new Set();
     const waterPlaced=job.materialWaterSources||=[];
     job.materialWaterSources=waterPlaced;
     const protectedFrame=p=>excluded.has(p.toString())||
-        [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].some(d=>bot.blockAt(p.offset(...d))?.name==='nether_portal');
+        [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]].some(d=>worldQueries().blockAt(bot, p.offset(...d))?.name==='nether_portal');
     let lastReason;
     while((stock().obsidian||0)<obsidian||supportCount()<cornerCount){
         runtime.assertCurrent?.();
@@ -91,8 +92,8 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
         if(target){
             attempted.add(target.toString());
             if(!await approach(runtime,bot,target)){lastReason={target:xyz(target),diagnostic:interaction(bot,target)};continue;}
-            const below=bot.blockAt(target.offset(0,-1,0));
-            if(!below||below.name==='lava'&&!bot.findBlock({matching:id('water'),point:target,maxDistance:2})){
+            const below=worldQueries().blockAt(bot, target.offset(0,-1,0));
+            if(!below||below.name==='lava'&&!worldQueries().findBlock(bot, {matching:id('water'),point:target,maxDistance:2})){
                 lastReason={target:xyz(target),reason:'Unknown or lava below without protective water'};continue;
             }
             const before=gatheringSupport?supportCount():stock().obsidian||0;
@@ -103,7 +104,7 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
                         .sort((a,b)=>(remainingUses(bot,b)??1)-(remainingUses(bot,a)??1))
                     :picks())[0];
                 if(!pick&&!gatheringSupport)return block('Replace depleted diamond/netherite pickaxe.');
-                const actual=bot.blockAt(target);
+                const actual=worldQueries().blockAt(bot, target);
                 if(!actual||(gatheringSupport?!GATHERABLE_SUPPORT.includes(actual.name):actual.name!=='obsidian'))return block('Target changed; inspect again.');
                 const face=interaction(bot,target,4).faces.find(f=>f.visible&&f.withinReach);
                 if(!face)return block('Target face is no longer accessible.');
@@ -111,8 +112,19 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
                 await bot.lookAt(new Vec3(face.point.x,face.point.y,face.point.z));
                 if(!actual.canHarvest(pick?.type??bot.heldItem?.type))return block('Tool cannot harvest target.');
                 await bot.dig(actual,true,'raycast');
-                await pickupNearbyItems(bot,false);
-                return toolResult('ok','Mining operation ended.');
+                // Dig completion precedes both entity spawn and inventory
+                // acknowledgement. A current can also move the item while
+                // pathfinder is approaching its original position.
+                for (let attempt=0;attempt<3;attempt++) {
+                    runtime.assertCurrent?.();
+                    await pickupNearbyItems(bot,false);
+                    for (let tick=0;tick<5;tick++) {
+                        const count = gatheringSupport ? supportCount() : stock().obsidian || 0;
+                        if (count > before) return toolResult('ok','Confirmed material pickup.');
+                        await runtime.wait(100);
+                    }
+                }
+                return block('Mining ended without a confirmed material pickup.');
             });
             runtime.assertCurrent?.();
             const gained=(gatheringSupport?supportCount():stock().obsidian||0)-before;
@@ -123,13 +135,13 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
         }
         if(gatheringSupport)break;
         // Produce more only from verified source lava. Never pour into flowing lava.
-        const lava=find('lava').find(p=>Number(bot.blockAt(p)?.getProperties?.().level)===0&&!attempted.has(p.toString()));
+        const lava=find('lava').find(p=>Number(worldQueries().blockAt(bot, p)?.getProperties?.().level)===0&&!attempted.has(p.toString()));
         if(!lava)break;
         attempted.add(lava.toString());
         if(!/^(minecraft:)?overworld$/.test(dimension))return block('Water conversion is supported here only in the Overworld. Mine existing obsidian or provide materials.');
         if(!stock().water_bucket){
             if(!stock().bucket)await runtime.execute('craftRecipe',{recipe_name:'bucket',num:1});
-            const water=find('water').find(p=>Number(bot.blockAt(p)?.getProperties?.().level)===0);
+            const water=find('water').find(p=>Number(worldQueries().blockAt(bot, p)?.getProperties?.().level)===0);
             if(!water||!stock().bucket)return block('Need water_bucket, or an empty bucket and a reachable source of water.',{lastReason});
             if(!await approach(runtime,bot,water)){lastReason={target:xyz(water),reason:'Water source inaccessible'};continue;}
             await useWater(runtime,bot,water,'fill');
@@ -137,7 +149,7 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
         }
         // Place water on a nearby full solid top face, above and adjacent to the source.
         const supports=[[1,0],[-1,0],[0,1],[0,-1]].map(([x,z])=>lava.offset(x,0,z))
-            .filter(p=>solid(bot.blockAt(p))&&bot.blockAt(p.offset(0,1,0))?.name==='air');
+            .filter(p=>solid(worldQueries().blockAt(bot, p))&&worldQueries().blockAt(bot, p.offset(0,1,0))?.name==='air');
         let poured=false;
         for(const support of supports){
             if(!await approach(runtime,bot,support))continue;
@@ -150,21 +162,38 @@ export async function provisionPortal(runtime,bot,{obsidian,cornerCount,excluded
                 await bot.equip(bucket,'hand');await bot.lookAt(new Vec3(top.point.x,top.point.y,top.point.z));
                 await bot.activateItem();await runtime.wait(500);
             });
-            if(bot.blockAt(support.offset(0,1,0))?.name==='water'){
+            if(worldQueries().blockAt(bot, support.offset(0,1,0))?.name==='water'){
                 waterPlaced.push(xyz(support.offset(0,1,0)));runtime.store.save?.();poured=true;break;
             }
         }
-        for(let n=0;poured&&n<30&&bot.blockAt(lava)?.name==='lava';n++)await runtime.wait(100);
-        update('convert',{source:xyz(lava),actual:bot.blockAt(lava)?.name});
-        if(bot.blockAt(lava)?.name==='obsidian')attempted.delete(lava.toString());
+        for(let n=0;poured&&n<30&&worldQueries().blockAt(bot, lava)?.name==='lava';n++)await runtime.wait(100);
+        update('convert',{source:xyz(lava),actual:worldQueries().blockAt(bot, lava)?.name});
+        if(worldQueries().blockAt(bot, lava)?.name==='obsidian') {
+            attempted.delete(lava.toString());
+            // Collect our source before breaking a converted ground block.
+            // Leave protective water in place above further lava.
+            const below = worldQueries().blockAt(bot,lava.offset(0,-1,0));
+            if (solid(below) && waterPlaced.length && stock().bucket) {
+                const {x,y,z} = waterPlaced.at(-1);
+                const source = new Vec3(x,y,z);
+                if (worldQueries().blockAt(bot,source)?.name === 'water' && await approach(runtime,bot,source)) {
+                    await useWater(runtime,bot,source,'fill');
+                    if (stock().water_bucket) {
+                        waterPlaced.pop();
+                        runtime.store.save?.();
+                        for (let i=0; i<20 && worldQueries().blockAt(bot,lava.offset(0,1,0))?.name==='water';i++) await runtime.wait(100);
+                    }
+                }
+            }
+        }
         else lastReason={target:xyz(lava),reason:'Source conversion not confirmed; need a reachable water placement face or different source'};
     }
     // Recover only sources placed by this provisioning operation.
     for(const stored of [...waterPlaced]){
         const p=new Vec3(stored.x,stored.y,stored.z);
-        if(stock().bucket&&Number(bot.blockAt(p)?.getProperties?.().level)===0&&await approach(runtime,bot,p))
+        if(stock().bucket&&Number(worldQueries().blockAt(bot, p)?.getProperties?.().level)===0&&await approach(runtime,bot,p))
             await useWater(runtime,bot,p,'fill');
-        if(bot.blockAt(p)?.name!=='water') {
+        if(worldQueries().blockAt(bot, p)?.name!=='water') {
             waterPlaced.splice(waterPlaced.indexOf(stored),1);runtime.store.save?.();
         }
     }

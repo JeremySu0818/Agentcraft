@@ -9,9 +9,8 @@ const DEFAULT_MAX_BLOCK_CHARS = 1200;
 const PUSH_INTERVAL_MS = 2000;
 const PUSH_TIMEOUT_MS = 1500;
 
-const cache = new Map();
-let lastPushKey = null;
-let lastPushAt = 0;
+let perceptions = new WeakMap();
+let positions = new WeakMap();
 
 /**
  * Base URL of the service this agent talks to: the profile's `cartography_service_url`, then the
@@ -29,7 +28,7 @@ export function getServiceUrl(agent = null) {
 }
 
 export function clearPerceptionCache() {
-    cache.clear();
+    perceptions = new WeakMap();
 }
 
 /**
@@ -53,8 +52,7 @@ export function serviceHeaders(extra = {}, agent = null) {
 }
 
 export function resetPushState() {
-    lastPushKey = null;
-    lastPushAt = 0;
+    positions = new WeakMap();
 }
 
 const AIR_NAMES = new Set(['air', 'cave_air', 'void_air']);
@@ -593,14 +591,16 @@ export async function fetchPerception(agent, opts = {}) {
     }
     const baseUrl = getServiceUrl(agent);
     const key = `${baseUrl},${position.x},${position.z},${size},${dimension || ''},${terrainAgentName(agent) || ''}`;
+    const owner = agent?.bot ?? agent ?? settings;
+    if (!perceptions.has(owner)) perceptions.set(owner,new Map());
+    const cache = perceptions.get(owner);
+    for (const [id,entry] of cache) if (entry.expiresAt <= Date.now()) cache.delete(id);
     const cached = cache.get(key);
     if (cached && cached.expiresAt > Date.now()) {
         if (opts.debug)
             console.log(`[topography] cache hit x=${position.x} z=${position.z} size=${size} chars=${cached.value.length}`);
         return cached.value;
     }
-    if (cached)
-        cache.delete(key);
     const timeoutMs = opts.timeout_ms ?? opts.timeoutMs ?? settings.topography_perception_timeout_ms ?? DEFAULT_TIMEOUT_MS;
     const url = buildUrl(baseUrl, position, opts, dimension, terrainAgentName(agent));
     const started = Date.now();
@@ -659,10 +659,11 @@ export function pushPosition(agent, opts = {}) {
     const baseUrl = getServiceUrl(agent);
     const key = `${baseUrl},${Math.floor(position.x / 16)},${Math.floor(position.z / 16)},${size}`;
     const now = Date.now();
-    if (key === lastPushKey && now - lastPushAt < PUSH_INTERVAL_MS)
+    const owner = agent?.bot ?? agent ?? settings;
+    const last = positions.get(owner);
+    if (key === last?.key && now - last.at < PUSH_INTERVAL_MS)
         return;
-    lastPushKey = key;
-    lastPushAt = now;
+    positions.set(owner,{key,at:now});
     const payload = { x: position.x, z: position.z, size_chunks: size };
     if (dimension)
         payload.dimension = dimension;
@@ -712,4 +713,16 @@ export function pushPositionIfMoved(agent, opts = {}) {
         debug: opts.debug ?? profile?.topography_debug ?? settings.topography_debug ?? false,
         ...opts
     });
+}
+
+// Both chat and autonomous turns use the same opt-in source, timeout, cache
+// and dimension checks. The mission context builder budgets this text together
+// with the local survey before the model receives it.
+export async function terrainContext(agent, profile = agent?.prompter?.profile) {
+    const enabled = (profile?.cartography_enabled ?? settings.cartography_enabled) &&
+        (profile?.topography_perception ?? settings.topography_perception ?? true);
+    if (!enabled) return '';
+    const opts = {enabled,debug:profile?.topography_debug ?? settings.topography_debug};
+    pushPosition(agent,opts);
+    return fetchPerception(agent,opts);
 }

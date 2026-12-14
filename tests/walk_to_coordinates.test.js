@@ -6,7 +6,7 @@ import { Vec3 } from 'vec3';
 import { executeTool, getToolDefinitions } from '../src/agent/commands/tool_registry.js';
 import { ActionManager } from '../src/agent/action_runtime.js';
 import { setSettings } from '../src/agent/settings.js';
-import { watchWalkingProgress } from '../src/agent/commands/tools/walk_to_coordinates.js';
+import { watchWalkingProgress, feetBlock } from '../src/agent/commands/tools/walk_to_coordinates.js';
 
 function fixture(goto) {
     const bot=new EventEmitter();
@@ -78,4 +78,27 @@ test('walking progress watchdog ignores jitter and detects a genuine stop',async
         now=200;
         await assert.rejects(monitor.promise,error=>error.code==='stuck');
     } finally {monitor.stop();}
+});
+
+test('a walk onto a block lower than full counts the floor above it as reached',async()=>{
+    setSettings({building_tools:true,allow_insecure_coding:false});
+    // Dirt path and farmland are 15/16 high: the feet end at y 64.9375, under block 65.
+    const f=fixture(bot=>{bot.entity.position=new Vec3(2.5,64.9375,3.5);return Promise.resolve();});
+    const result=await executeTool(f.agent,'walkToCoordinates',{x:2,y:65,z:3});
+    assert.equal(result.status,'ok',result.text);
+    assert.deepEqual(feetBlock(new Vec3(2.5,65.5,3.5)),new Vec3(2,65,3)); // bottom slab keeps its cell
+    assert.deepEqual(feetBlock(new Vec3(2.5,64,3.5)),new Vec3(2,64,3)); // a full block below is not the floor above
+});
+
+test('under fair play a failed walk reports only the blocks the bot knows round it',async t=>{
+    const { setWorldQueries } = await import('../src/agent/library/world_queries.js');
+    // the bot knows nothing round it: every spot is unseen, whatever the server sent
+    setWorldQueries({ blockAt:()=>null, believedAt:()=>null, whyNoBlock:()=>'unseen' });
+    t.after(()=>setWorldQueries(null));
+    setSettings({building_tools:true});
+    const f=fixture(()=>Promise.reject(new Error('No path to the goal!')));
+    const result=await executeTool(f.agent,'walkToCoordinates',{x:2,y:65,z:3});
+    assert.equal(result.code,'unreachable');
+    assert.doesNotMatch(result.text,/oak_stairs/);
+    assert.match(result.text,/"seen":false/);
 });

@@ -1,10 +1,11 @@
+import { worldQueries } from '../library/world_queries.js';
 import {Vec3} from 'vec3';
 import pf from 'mineflayer-pathfinder';
 const pos=p=>({x:p.x,y:p.y,z:p.z});
 const key=p=>p.toString();
 const airNames=new Set(['air','cave_air','void_air']);
 export function cell(bot,p) {
-    const b=bot.blockAt(p);
+    const b=worldQueries().blockAt(bot, p);
     if(!b)return {position:pos(p),loaded:false};
     return {position:pos(p),loaded:true,name:b.name,state:b.stateId,
         properties:b.getProperties?.()||{},shapes:b.shapes|| (b.boundingBox==='block'?[[0,0,0,1,1,1]]:[]),

@@ -1,3 +1,4 @@
+import { worldQueries } from '../library/world_queries.js';
 import {provisionPortal,SUPPORT_BLOCKS} from './portal_materials.js';
 import WalkToCoordinates from '../commands/tools/walk_to_coordinates.js';
 import {sky,stand,interaction} from '../spatial/observe.js';
@@ -29,7 +30,7 @@ export async function travel(runtime,bot,args) {
             const angle=direction+turn;
             const waypoint=start.offset(Math.cos(angle)*length,Math.max(-8,Math.min(8,delta.y)),Math.sin(angle)*length).floored();
             target=[0,1,-1,2,-2,3,-3,4,-4,5,-5,6,-6,7,-7,8,-8].map(y=>waypoint.offset(0,y,0))
-                .find(p=>safeFloor(bot.blockAt(p.offset(0,-1,0)))&&air(bot.blockAt(p))&&air(bot.blockAt(p.offset(0,1,0))));
+                .find(p=>safeFloor(worldQueries().blockAt(bot, p.offset(0,-1,0)))&&air(worldQueries().blockAt(bot, p))&&air(worldQueries().blockAt(bot, p.offset(0,1,0))));
             if(!target)continue;
         }
         tried.push(coords(target));
@@ -53,8 +54,8 @@ export async function exploreStructure(runtime,bot,args,remember) {
     if(!ids.length)throw new Error('No provided block markers exist in this Minecraft version.');
     const dimension=bot.game.dimension;
     const radius=Math.max(16,Math.min(96,args.radius??72));
-    const hits=bot.findBlocks({matching:ids,maxDistance:radius,count:512})
-        .map(p=>({p,name:bot.blockAt(p)?.name}));
+    const hits=worldQueries().findBlocks(bot, {matching:ids,maxDistance:radius,count:512})
+        .map(p=>({p,name:worldQueries().blockAt(bot, p)?.name}));
     const botPos=bot.entity.position;
     const scored=hits.map(h=>{
         const local=hits.filter(o=>o.p.distanceTo(h.p)<24);
@@ -119,13 +120,13 @@ export function portalSite(bot,origin,options) {
     const problems=[],geometry=frame(origin,axis,width,height);
     const required=new Set(geometry.required.map(String));
     for(const {p,corner} of geometry.order) {
-        const b=bot.blockAt(p);
+        const b=worldQueries().blockAt(bot, p);
         if(!b)problems.push({position:coords(p),reason:'unloaded'});
         else if(!air(b)&&!(required.has(String(p))&&b.name==='obsidian')&&!(corner&&safeFloor(b)))
             problems.push({position:coords(p),reason:'frame_obstructed',block:b.name});
     }
     for(const p of geometry.opening){
-        const b=bot.blockAt(p);
+        const b=worldQueries().blockAt(bot, p);
         if(!b||!air(b)&&b.name!=='nether_portal')problems.push({position:coords(p),reason:b?'opening_obstructed':'unloaded',block:b?.name});
     }
     for(let u=0;u<width;u++)for(const side of [-1,1]){
@@ -138,7 +139,7 @@ export function portalSite(bot,origin,options) {
         }
     }
     for(const {p} of geometry.order.filter(v=>v.p.y===origin.y))
-        if(!safeFloor(bot.blockAt(p.offset(0,-1,0))))problems.push({position:coords(p),reason:'foundation_missing'});
+        if(!safeFloor(worldQueries().blockAt(bot, p.offset(0,-1,0))))problems.push({position:coords(p),reason:'foundation_missing'});
     if(requireSky)for(const {p} of geometry.order.filter(v=>v.p.y===origin.y+height-1)){
         const evidence=sky(bot,p.offset(0,1,0));if(evidence.status!=='open')problems.push({position:coords(p),reason:'sky_'+evidence.status,evidence});
     }
@@ -179,10 +180,10 @@ export async function buildPortal(runtime,bot,args,remember) {
     Object.assign(job,options);job.status='building';
     targetStore.portalBuilds=jobs;runtime.store.save?.();
     await remember({name:`portal-site-${origin.x}-${origin.y}-${origin.z}-${options.axis}`,kind:'portal_site',...coords(origin),note:JSON.stringify(options)});
-    const intact=()=>required.every(p=>bot.blockAt(p)?.name==='obsidian');
-    const active=()=>opening.every(p=>bot.blockAt(p)?.name==='nether_portal'&&
-        (!bot.blockAt(p).getProperties?.().axis||bot.blockAt(p).getProperties().axis===options.axis));
-    const missing=required.filter(p=>bot.blockAt(p)?.name!=='obsidian').length;
+    const intact=()=>required.every(p=>worldQueries().blockAt(bot, p)?.name==='obsidian');
+    const active=()=>opening.every(p=>worldQueries().blockAt(bot, p)?.name==='nether_portal'&&
+        (!worldQueries().blockAt(bot, p).getProperties?.().axis||worldQueries().blockAt(bot, p).getProperties().axis===options.axis));
+    const missing=required.filter(p=>worldQueries().blockAt(bot, p)?.name!=='obsidian').length;
     const creative=bot.game?.gameMode==='creative';
     if(!creative&&args.gatherMaterials!==false&&!active()) {
         const excluded=new Set(jobs.filter(j=>j.dimension===dim).flatMap(j=>frame(new Vec3(j.x,j.y,j.z),j.axis,j.width,j.height).order.map(v=>v.p.toString())));
@@ -193,7 +194,7 @@ export async function buildPortal(runtime,bot,args,remember) {
                 excluded.add(p.toString());
             }
         const materials=await provisionPortal(runtime,bot,{obsidian:missing,
-            cornerCount:order.filter(v=>v.corner&&air(bot.blockAt(v.p))).length,
+            cornerCount:order.filter(v=>v.corner&&air(worldQueries().blockAt(bot, v.p))).length,
             excluded,radius:Math.max(4,Math.min(64,args.materialRadius??32)),job});
         runtime.assertCurrent();
         if(materials.status!=='ok')return {...materials,job};
@@ -226,17 +227,17 @@ export async function buildPortal(runtime,bot,args,remember) {
     if(!active()){
         for(const {p,corner} of order){
             runtime.assertCurrent();
-            if(!air(bot.blockAt(p)))continue;
-            const inv=inventory(bot),left=required.filter(q=>bot.blockAt(q)?.name!=='obsidian').length;
+            if(!air(worldQueries().blockAt(bot, p)))continue;
+            const inv=inventory(bot),left=required.filter(q=>worldQueries().blockAt(bot, q)?.name!=='obsidian').length;
             const type=!corner?'obsidian':creative?(SUPPORT_BLOCKS.find(n=>bot.registry?.blocksByName?.[n])||'cobblestone'):(SUPPORT_BLOCKS.find(n=>inv[n])||(inv.obsidian>left?'obsidian':null));
             if(!type)return toolResult('blocked','Supply solid corner supports or extra obsidian.','portal_support',{job});
             if(!await approach(p))return toolResult('blocked','No usable approach for placement. Prepare an access platform.','portal_approach',{target:coords(p),job});
             const result=await runtime.execute('placeBlockAt',{type,...coords(p)});
             await runtime.wait(120);
-            if(bot.blockAt(p)?.name!==type)return toolResult('blocked','Placement not confirmed. Inspect exact target and support faces, then resume.','portal_place',{target:coords(p),result,interaction:interaction(bot,p),job});
+            if(worldQueries().blockAt(bot, p)?.name!==type)return toolResult('blocked','Placement not confirmed. Inspect exact target and support faces, then resume.','portal_place',{target:coords(p),result,interaction:interaction(bot,p),job});
             job.placed.push(coords(p));runtime.store.save?.();
         }
-        if(!intact()||!opening.every(p=>air(bot.blockAt(p))))return toolResult('blocked','Frame/opening changed. Inspect and repair before ignition.','portal_geometry',{job});
+        if(!intact()||!opening.every(p=>air(worldQueries().blockAt(bot, p))))return toolResult('blocked','Frame/opening changed. Inspect and repair before ignition.','portal_geometry',{job});
         const lighter=bot.inventory.items().find(i=>i.name==='flint_and_steel');
         if(!lighter&&!creative)return blocked('Need flint_and_steel to ignite.');
         const base=options.axis==='x'?origin.offset(1,0,0):origin.offset(0,0,1);
@@ -245,7 +246,7 @@ export async function buildPortal(runtime,bot,args,remember) {
         const face=interaction(bot,base).faces.find(f=>f.face==='up'&&f.withinReach&&f.visible);
         if(!face)return toolResult('blocked','Top face for ignition is occluded or out of reach.','portal_ignition',{interaction:interaction(bot,base),job});
         await bot.lookAt(new Vec3(face.point.x,face.point.y,face.point.z));
-        await bot.activateBlock(bot.blockAt(base),new Vec3(0,1,0),new Vec3(.5,1,.5));
+        await bot.activateBlock(worldQueries().blockAt(bot, base),new Vec3(0,1,0),new Vec3(.5,1,.5));
         for(let n=0;n<30&&!active();n++)await runtime.wait(100);
     }
     if(!intact()||!active())return toolResult('blocked','Ignition not confirmed.','portal_ignition',{job});

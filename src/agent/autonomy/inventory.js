@@ -1,3 +1,4 @@
+import { worldQueries } from '../library/world_queries.js';
 import {asToolResult,toolResult} from '../tool_result.js';
 import {inventory} from './store.js';
 import {getSmeltOutput} from '../../utils/mcdata.js';
@@ -22,7 +23,7 @@ export async function manage(runtime,bot,{items=[],targetFreeSlots=null,craftChe
     if(!candidates().length)return full('None of the selected items are currently in the inventory.');
     const dimension=bot.game.dimension;
     const ids=['chest','trapped_chest','barrel'].map(n=>bot.registry.blocksByName[n]?.id).filter(Number.isInteger);
-    const nearby=()=>bot.findBlocks({matching:ids,maxDistance:5,count:16});
+    const nearby=()=>worldQueries().findBlocks(bot, {matching:ids,maxDistance:5,count:16});
     const seen=new Set();
     let placed=false, storedItems=0, blocker='';
     while(candidates().length>0&&(targetFreeSlots==null||free()<targetFreeSlots)) {
@@ -41,13 +42,13 @@ export async function manage(runtime,bot,{items=[],targetFreeSlots=null,craftChe
             const origin=bot.entity.position.floored();
             const spot=[[1,0],[0,1],[-1,0],[0,-1],[1,1],[-1,1],[-1,-1],[1,-1]]
                 .map(([x,z])=>origin.offset(x,0,z))
-                .find(v=>bot.blockAt(v)?.name==='air'&&bot.blockAt(v.offset(0,1,0))?.name==='air'&&
-                    bot.blockAt(v.offset(0,-1,0))?.boundingBox==='block');
+                .find(v=>worldQueries().blockAt(bot, v)?.name==='air'&&worldQueries().blockAt(bot, v.offset(0,1,0))?.name==='air'&&
+                    worldQueries().blockAt(bot, v.offset(0,-1,0))?.boundingBox==='block');
             if(!spot){blocker='Find a clear adjacent space on solid ground to place a chest.';break;}
             const result=asToolResult(await runtime.execute('placeBlockAt',{type:'chest',x:spot.x,y:spot.y,z:spot.z}));
             store.journal('inventory_place',{spot,result});
             await runtime.wait(250);
-            if(bot.blockAt(spot)?.name!=='chest'){blocker='Chest placement unconfirmed: '+result.text;break;}
+            if(worldQueries().blockAt(bot, spot)?.name!=='chest'){blocker='Chest placement unconfirmed: '+result.text;break;}
             if(result.status!=='ok'){blocker='Cannot place storage chest. '+result.text;break;}
             placed=true;
             continue;
@@ -57,7 +58,7 @@ export async function manage(runtime,bot,{items=[],targetFreeSlots=null,craftChe
         if(!blocks.length)break;
         if(bot.entity.position.distanceTo(p)>4)await runtime.execute('goToCoordinates',{x:p.x,y:p.y,z:p.z,closeness:2});
         if(bot.game.dimension!==dimension)return full('Dimension changed during storage.');
-        const window=await bot.openContainer(bot.blockAt(p));
+        const window=await bot.openContainer(worldQueries().blockAt(bot, p));
         try {
             const windowFree=()=>Number.isInteger(window.inventoryStart)&&Number.isInteger(window.inventoryEnd)
                 ?window.slots.slice(window.inventoryStart,window.inventoryEnd).filter(s=>!s).length
@@ -111,7 +112,7 @@ export function expected(bot,name,args) {
     return [...new Set(drops.filter(Boolean))];
 }
 function nearbyDrop(bot,targets) {
-    return Object.values(bot.entities||{}).filter(e=>{
+    return worldQueries().entities(bot).filter(e=>{
         if(e.name!=='item'||e.position.distanceTo(bot.entity.position)>12)return false;
         try{return targets.includes(e.getDroppedItem()?.name);}catch{return false;}
     }).sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0];
