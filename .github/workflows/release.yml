@@ -1,0 +1,63 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+          node -e "const p=require('./package.json'),l=require('./package-lock.json');require('assert')(p.version===l.version&&p.name===l.name&&p.version===l.packages[''].version)"
+  checks:
+    needs: version
+    uses: ./.github/workflows/checks.yml
+  live:
+    needs: version
+    runs-on: ubuntu-latest
+    environment: minecraft-test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: npm ci --ignore-scripts && npm run build
+      - name: Run the authorized Java 26.3 fixture
+        env:
+          MC_TEST_SERVER_URL: ${{ vars.MC_TEST_SERVER_URL }}
+          MC_TEST_SERVER_SHA256: ${{ vars.MC_TEST_SERVER_SHA256 }}
+          MC_EULA_ACCEPTED: ${{ vars.MC_EULA_ACCEPTED }}
+        run: |
+          test "$MC_EULA_ACCEPTED" = true
+          test -n "$MC_TEST_SERVER_SHA256"
+          curl --fail --proto '=https' -o "$RUNNER_TEMP/server.jar" "$MC_TEST_SERVER_URL"
+          printf '%s  %s\n' "$MC_TEST_SERVER_SHA256" "$RUNNER_TEMP/server.jar" | sha256sum --check
+          MC_TEST_SERVER_JAR="$RUNNER_TEMP/server.jar" AGENTCRAFT_CHROMIUM="$(command -v google-chrome)" npm run test:live
+  publish:
+    needs: [checks, live]
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: distribution
+      - run: sha256sum --check SHA256SUMS && npm publish ./*.tgz --access public --provenance

@@ -1,37 +1,20 @@
-FROM node:22-bookworm-slim
-
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    # git \
-    # unzip \
-    python3 \
-    python-is-python3 \
-    python3-pip \
-    # tmux \
-    xvfb \
-    xauth \
-    libgl1-mesa-dev \
-    libgles2-mesa-dev \
-    libosmesa6-dev \
-    build-essential \
-    libcairo2-dev \
-    libpango1.0-dev \
-    libjpeg-dev \
-    libgif-dev \
-    librsvg2-dev \
-    libxi-dev \
-    libxinerama-dev \
-    libxrandr-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /app
-
-COPY package*.json .
-COPY patches ./patches
-RUN npm ci
-
+FROM node:24-bookworm-slim AS build
+WORKDIR /source
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts
 COPY . .
+RUN npm pack --silent --pack-destination /tmp && \
+    npm install --offline --prefix /opt/runtime --omit=dev --ignore-scripts /tmp/*agentcraft-*.tgz
 
-CMD ["npm", "start"]
+FROM node:24-bookworm-slim
+ENV AGENTCRAFT_HOME=/data AGENTCRAFT_CHROMIUM=/usr/bin/chromium \
+    MINDCRAFT_BIND_HOST=0.0.0.0 NODE_ENV=production
+RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates fonts-noto-cjk tini && \
+    rm -rf /var/lib/apt/lists/* && install -d -o node -g node -m 0700 /data
+COPY --from=build /opt/runtime /opt/runtime
+RUN ln -s /opt/runtime/node_modules/.bin/agentcraft /usr/local/bin/agentcraft
+WORKDIR /data
+USER node
+EXPOSE 8080
+ENTRYPOINT ["/usr/bin/tini","--","agentcraft"]
+CMD ["start"]
