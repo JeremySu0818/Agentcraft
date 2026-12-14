@@ -1,24 +1,13 @@
-import { readFileSync } from 'fs';
+import { readFileSync } from 'node:fs';
 
-let keys = {};
-try {
-    const data = readFileSync('./keys.json', 'utf8');
-    keys = JSON.parse(data);
-} catch (err) {
-    console.warn('keys.json not found. Defaulting to environment variables.'); // still works with local models
-}
-
-export function getKey(name) {
-    let key = keys[name];
-    if (!key) {
-        key = process.env[name];
-    }
-    if (!key) {
-        throw new Error(`API key "${name}" not found in keys.json or environment variables!`);
-    }
-    return key;
-}
-
+// Legacy adapter keys are opt-in. Never trust a keys.json in the launch directory.
+const keys = process.env.AGENTCRAFT_KEYS_FILE
+    ? JSON.parse(readFileSync(process.env.AGENTCRAFT_KEYS_FILE,'utf8')) : {};
 export function hasKey(name) {
-    return keys[name] || process.env[name];
+    return process.env[name] ?? keys[name];
+}
+export function getKey(name) {
+    const value = hasKey(name);
+    if (!value) throw new Error('Missing credential ' + name);
+    return value;
 }

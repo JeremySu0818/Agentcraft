@@ -288,11 +288,11 @@ export function probeModelContextWindow(model, { profile = null, settings = null
         const signal = AbortSignal.timeout(timeoutMs);
         try {
             if (prefix === 'ollama') {
-                const url = new URL('/api/show', baseUrl || 'http://127.0.0.1:11434');
+                const url = new URL((baseUrl || 'http://127.0.0.1:11434').replace(/\/$/,'') + '/api/show');
                 const res = await fetch(url, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ model: model.model_name || 'sweaterdog/andy-4:micro-q8_0' }),
+                    headers: { 'Content-Type': 'application/json', ...(model.apiKey && {Authorization:'Bearer ' + model.apiKey}) },
+                    redirect:'error',body: JSON.stringify({ model: model.model_name }),
                     signal
                 });
                 if (!res.ok) return null;
@@ -310,11 +310,11 @@ export function probeModelContextWindow(model, { profile = null, settings = null
             }
             if (baseUrl) {
                 const normalized = String(baseUrl).replace(/\/+$/, '');
-                const modelsUrl = normalized.endsWith('/v1') ? `${normalized}/models` : `${normalized}/v1/models`;
+                const modelsUrl = prefix === 'openai' || normalized.endsWith('/v1') ? `${normalized}/models` : `${normalized}/v1/models`;
                 const headers = {};
                 const key = model.openai?.apiKey || model.client?.apiKey || model.vllm?.apiKey || model.apiKey;
                 if (key && key !== 'unused' && key !== 'lm-studio') headers.Authorization = `Bearer ${key}`;
-                const res = await fetch(modelsUrl, { headers, signal });
+                const res = await fetch(modelsUrl, { headers, signal, redirect:'error' });
                 if (!res.ok) return null;
                 const body = await res.json();
                 const entry = findModelEntry(body?.data, model.model_name);

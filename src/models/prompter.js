@@ -1,3 +1,4 @@
+import { botPath } from '../config/paths.js';
 import { readFileSync, mkdirSync, writeFileSync} from 'fs';
 import { Examples } from '../utils/examples.js';
 import { getCommandDocs } from '../agent/commands/index.js';
@@ -15,7 +16,7 @@ import { getToolDefinitions } from '../agent/commands/tool_registry.js';
 import { responseFormatSchema } from './_response_format.js';
 import { narrationInstructions, narrationConfig } from '../agent/narration.js';
 import { UsageMeter } from './usage.js';
-import { fetchPerception, pushPosition, isOverworld } from '../agent/topography/service.js';
+import { terrainContext, isOverworld } from '../agent/topography/service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,7 +24,7 @@ const __dirname = path.dirname(__filename);
 export class Prompter {
     constructor(agent, profile) {
         this.agent = agent;
-        this.profile = profile;
+        this.profile = structuredClone(profile);
         const defaults_dir = path.join(__dirname, '../../profiles/defaults');
         this.use_tools = profile.use_function_calling ?? settings.use_function_calling ?? true;
         this.use_brain = profile.use_brain_agent ?? settings.use_brain_agent ?? false;
@@ -110,7 +111,7 @@ export class Prompter {
         this.cancelEpoch = 0;
         this.roleEpochs = new Map();
         this.usage = new UsageMeter(this.profile.usage_budget ?? settings.usage_budget,
-            {file:`./bots/${this.profile.name}/usage.json`});
+            {file:botPath(this.profile.name, 'usage.json')});
         for (const model of [this.chat_model,this.brain_model,this.task_model,this.rp_model]) {
             this.usage.instrument(model, this.profile.model_pricing ?? settings.model_pricing);
         }
@@ -171,8 +172,8 @@ export class Prompter {
         }
 
         this.skill_libary = new SkillLibrary(agent, this.embedding_model);
-        mkdirSync(`./bots/${name}`, { recursive: true });
-        writeFileSync(`./bots/${name}/last_profile.json`, JSON.stringify(this.profile, null, 4), (err) => {
+        mkdirSync(botPath(name), { recursive: true });
+        writeFileSync(botPath(name, 'last_profile.json'), JSON.stringify(this.profile, null, 4), (err) => {
             if (err) {
                 throw new Error('Failed to save profile:', err);
             }
@@ -229,21 +230,8 @@ export class Prompter {
         }
         const topographyEnabled = this.profile?.cartography_enabled ?? settings.cartography_enabled ?? false;
         const perceptionEnabled = topographyEnabled && (this.profile?.topography_perception ?? settings.topography_perception ?? true);
-        const topographyDebug = this.profile?.topography_debug ?? settings.topography_debug ?? false;
-        if (prompt.includes('$TOPOGRAPHY')) {
-            let perception = '';
-            if (perceptionEnabled) {
-                try {
-                    perception = await fetchPerception(this.agent, { enabled: perceptionEnabled, debug: topographyDebug });
-                } catch (error) {
-                    console.warn('Failed to build topography perception:', error);
-                    perception = '';
-                }
-            }
-            prompt = prompt.replaceAll('$TOPOGRAPHY', perception);
-            if (perceptionEnabled)
-                pushPosition(this.agent, { enabled: perceptionEnabled, debug: topographyDebug });
-        }
+        if (prompt.includes('$TOPOGRAPHY'))
+            prompt = prompt.replaceAll('$TOPOGRAPHY', await terrainContext(this.agent,this.profile));
         if (prompt.includes('$TOPO_GUIDE')) {
             prompt = prompt.replaceAll(
                 '$TOPO_GUIDE',
@@ -373,9 +361,10 @@ export class Prompter {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(seconds * 1000)]);
         let abort;
         let text, calls;
+        const vision = visionSettings(this.profile, settings);
         try {
             [text, calls] = await this.usage.run(role, () => Promise.race([
-                sendToolRequest(model, requestMessages, prompt, tools, response_format, {signal,role, nativeVision:visionSettings(this.profile, settings).nativeVision, buildingTools:visionSettings(this.profile, settings).buildingTools, maxContextImages:visionSettings(this.profile, settings).maxContextImages, maxContextBuildingInspections:this.profile.max_context_building_inspections ?? settings.max_context_building_inspections ?? 2}),
+                sendToolRequest(model, requestMessages, prompt, tools, response_format, {signal, role, nativeVision:vision.nativeVision, buildingTools:vision.buildingTools, maxContextImages:vision.maxContextImages, maxContextBuildingInspections:vision.maxContextBuildingInspections}),
                 new Promise((_, reject) => {
                     abort = () => reject(signal.reason);
                     signal.addEventListener('abort', abort, {once:true});
@@ -386,7 +375,7 @@ export class Prompter {
             signal.removeEventListener('abort', abort);
             this.pendingControllers.delete(controller);
         }
-        await this._saveLog(prompt, (visionSettings(this.profile, settings).buildingTools ? compactBuildingInspections(structuredClone(messages), 0) : messages), JSON.stringify({ text, calls }), 'tools');
+        await this._saveLog(prompt, (vision.buildingTools ? compactBuildingInspections(structuredClone(messages), 0, {summaries:true}) : messages), JSON.stringify({ text, calls }), 'tools');
         return [text.includes('</think>') ? text.split('</think>').pop() : text, calls];
     }
 
@@ -584,9 +573,9 @@ export class Prompter {
         let task_id = this.agent.task.task_id;
         let logDir;
         if (task_id == null) {
-            logDir = path.join(__dirname, `../../bots/${this.agent.name}/logs`);
+            logDir = botPath(this.agent.name, 'logs');
         } else {
-            logDir = path.join(__dirname, `../../bots/${this.agent.name}/logs/${task_id}`);
+            logDir = botPath(this.agent.name, 'logs', String(task_id));
         }
 
         await fs.mkdir(logDir, { recursive: true });

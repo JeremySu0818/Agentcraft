@@ -1,3 +1,4 @@
+import {modelFetch} from './transport.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { strictFormat } from '../utils/text.js';
 import { getKey } from '../utils/keys.js';
@@ -9,7 +10,7 @@ export class Claude {
         this.model_name = model_name;
         this.params = params || {};
 
-        let config = {};
+        let config = {fetch:modelFetch};
         if (url)
             config.baseURL = url;
         

@@ -1,34 +1,30 @@
-import { promises as fs } from 'fs';
-import path from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
+import { Andy } from './andy.js';
+import { AzureGPT } from './azure.js';
+import { Cerebras } from './cerebras.js';
+import { Claude } from './claude.js';
+import { DeepSeek } from './deepseek.js';
+import { Gemini } from './gemini.js';
+import { GPT } from './gpt.js';
+import { Grok } from './grok.js';
+import { GroqCloudAPI } from './groq.js';
+import { HuggingFace } from './huggingface.js';
+import { Hyperbolic } from './hyperbolic.js';
+import { LMStudio } from './lmstudio.js';
+import { Mercury } from './mercury.js';
+import { Mistral } from './mistral.js';
+import { Novita } from './novita.js';
+import { Ollama } from './ollama.js';
+import { OllamaCloud } from './ollama_cloud.js';
+import { OpenRouter } from './openrouter.js';
+import { Qwen } from './qwen.js';
+import { Replay } from './replay.js';
+import { ReplicateAPI } from './replicate.js';
+import { VLLM } from './vllm.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Dynamically discover model classes in this directory.
-// Each model class must export a static `prefix` string.
-const apiMap = await (async () => {
-    const map = Object.create(null);
-    const files = (await fs.readdir(__dirname))
-        .filter(f => f.endsWith('.js') && f !== '_model_map.js' && f !== 'prompter.js');
-    for (const file of files) {
-        try {
-            const moduleUrl = pathToFileURL(path.join(__dirname, file)).href;
-            const mod = await import(moduleUrl);
-            for (const exported of Object.values(mod)) {
-                if (typeof exported === 'function' && Object.prototype.hasOwnProperty.call(exported, 'prefix')) {
-                    const prefix = exported.prefix;
-                    if (typeof prefix === 'string' && prefix.length > 0) {
-                        map[prefix] = exported;
-                    }
-                }
-            }
-        } catch (e) {
-            console.warn('Failed to load model module:', file, e?.message || e);
-        }
-    }
-    return map;
-})();
+const adapters = [
+    Andy, AzureGPT, Cerebras, Claude, DeepSeek, Gemini, GPT, Grok, GroqCloudAPI, HuggingFace, Hyperbolic, LMStudio, Mercury, Mistral, Novita, Ollama, OllamaCloud, OpenRouter, Qwen, Replay, ReplicateAPI, VLLM
+];
+const apiMap = Object.freeze(Object.assign(Object.create(null), Object.fromEntries(adapters.map(type => [type.prefix, type]))));
 
 const apiAliases = {
     local: 'ollama',
@@ -40,6 +36,7 @@ export function selectAPI(profile) {
     if (typeof profile === 'string' || profile instanceof String) {
         profile = {model: profile};
     }
+    profile = {...profile};
     if (profile.api) profile.api = apiAliases[profile.api] || profile.api;
     const modelPrefix = profile.model?.split('/')[0];
     const prefixAPI = apiAliases[modelPrefix] || modelPrefix;
@@ -74,7 +71,7 @@ export function selectAPI(profile) {
         throw new Error(`Unknown api: ${profile.api}`);
     }
     let model_name = profile.model;
-    if (prefixAPI === profile.api) {
+    if (!profile.explicit && prefixAPI === profile.api) {
         model_name = profile.model.slice(modelPrefix.length).replace(/^\//, '');
     }
     profile.model = model_name === "" ? null : model_name; // if model is empty, set to null
@@ -82,8 +79,9 @@ export function selectAPI(profile) {
 }
 
 export function createModel(profile) {
+    profile = {...profile};
     if (profile.api) profile.api = apiAliases[profile.api] || profile.api;
-    if (apiMap[profile.model]) {
+    if (!profile.explicit && apiMap[profile.model]) {
         // if the model value is an api (instead of a specific model name)
         // then set model to null so it uses the default model for that api
         profile.model = null;

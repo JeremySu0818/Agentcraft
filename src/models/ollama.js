@@ -1,3 +1,4 @@
+import {modelFetch} from './transport.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { strictFormat } from '../utils/text.js';
 
@@ -6,13 +7,15 @@ export class Ollama {
     constructor(model_name, url, params) {
         this.model_name = model_name;
         this.params = params;
-        this.url = url || 'http://127.0.0.1:11434';
+        this.url = (url || 'http://127.0.0.1:11434').replace(/(\/v1)?\/?$/, '');
+        this.apiKey = process.env.AGENTCRAFT_OLLAMA_KEY;
         this.chat_endpoint = '/api/chat';
         this.embedding_endpoint = '/api/embed';
     }
 
     async sendRequest(turns, systemMessage, imageBuffer = null, signal) {
-        let model = this.model_name || 'sweaterdog/andy-4:micro-q8_0';
+        const model = this.model_name;
+        if (!model) throw new Error('model');
         let messages = strictFormat(turns.map(turn => ({ ...turn })));
         messages.unshift({ role: 'system', content: systemMessage });
         if (imageBuffer) {
@@ -89,12 +92,11 @@ export class Ollama {
     }
 
     async send(endpoint, body, {signal} = {}) {
-        const url = new URL(endpoint, this.url);
+        const url = new URL(this.url + endpoint);
         let method = 'POST';
         let headers = new Headers({ 'Content-Type': 'application/json' });
         if (this.apiKey) headers.set('Authorization', `Bearer ${this.apiKey}`);
-        const request = new Request(url, { method, headers, body: JSON.stringify(body), signal });
-        const res = await fetch(request);
+        const res = await modelFetch(url, {method,headers,body:JSON.stringify(body),signal});
         if (!res.ok) {
             const data = await res.json().catch(() => null);
             const err = new Error(`Ollama status ${res.status}${data?.error ? ': ' + data.error : ''}`);

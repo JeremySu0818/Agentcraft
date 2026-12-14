@@ -1,3 +1,4 @@
+import {modelFetch} from './transport.js';
 import OpenAIApi from 'openai';
 import { getKey, hasKey } from '../utils/keys.js';
 import { strictFormat } from '../utils/text.js';
@@ -19,7 +20,7 @@ export class GPT {
         this.params = params;
         this.url = url; // store so that we know whether a custom URL has been set
 
-        const config = {};
+        const config = {fetch:modelFetch};
         if (url)
             config.baseURL = url;
 
@@ -37,7 +38,8 @@ export class GPT {
     }
 
     async sendRequest(turns, systemMessage, stop_seq='***') {
-        const model = this.model_name || "gpt-5.4-mini";
+        const model = this.model_name;
+        if (!model) throw new Error('Select a chat model');
         let res;
 
         try {
@@ -132,7 +134,7 @@ const sendAudioRequest = async (text, model, voice, url) => {
         input: text
     };
 
-    const config = {};
+    const config = {fetch:modelFetch};
 
     if (url)
         config.baseURL = url;

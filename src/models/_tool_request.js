@@ -4,14 +4,6 @@ import { defaultClaudeMaxTokens } from './claude_limits.js';
 import { readFile, stat } from 'node:fs/promises';
 import { parseBuildingSnapshot, buildingSnapshotSummary } from '../agent/building_inspections.js';
 
-const defaults = {
-    openai: 'gpt-5.4-mini', anthropic: 'claude-sonnet-4-6', google: 'gemini-2.5-flash',
-    groq: 'openai/gpt-oss-120b', cerebras: 'gpt-oss-120b', ollama: 'sweaterdog/andy-4:micro-q8_0',
-    ollama_cloud: 'gpt-oss:120b', andy: 'auto', mistral: 'mistral-large-latest', lmstudio: 'andy-4.1',
-    deepseek: 'deepseek-chat', qwen: 'qwen-plus', grok: 'grok-4.1-fast-non-reasoning', mercury: 'mercury-coder-small',
-    novita: 'meta-llama/llama-4-scout-17b-16e-instruct', vllm: 'deepseek-ai/DeepSeek-R1-Distill-Qwen-32B',
-};
-
 export function normalizeToolResponse(text, calls = []) {
     if (text != null && typeof text !== 'string') throw new Error('Provider returned non-text completion content');
     // OpenAI-compatible providers may send "tool_calls": null for a plain text answer.
@@ -65,28 +57,29 @@ export function supportsNativeTools(provider) {
 }
 
 export function supportsToolImages(provider) {
-    if (!['qwen','openai'].includes(provider?.constructor?.prefix)) return false;
+    if (!['qwen','openai','ollama','anthropic'].includes(provider?.constructor?.prefix)) return false;
     return provider.capabilities?.tool_image_input === true;
 }
 
 // Old saved system messages are historical: never reload their full grid into a new task.
-export function compactBuildingInspections(history, limit = 2) {
+// summaries also shortens detail:'summary' results, for what is kept after the loop.
+export function compactBuildingInspections(history, limit = 2, {summaries = false} = {}) {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > 20) limit = 2;
     let retained = 0;
     for (const turn of [...history].reverse()) {
         const prefix = turn.role === 'system' && typeof turn.content === 'string' && turn.content.startsWith('inspectBuilding: ') ? 'inspectBuilding: ' : '';
         if (!(turn.role === 'tool' && turn.name === 'inspectBuilding') && !prefix) continue;
         if (typeof turn.content !== 'string') continue;
-        const snapshot = parseBuildingSnapshot(turn.content.slice(prefix.length));
+        const snapshot = parseBuildingSnapshot(turn.content.slice(prefix.length), {summaries});
         if (!snapshot) continue;
-        if (!prefix && retained++ < limit) continue;
+        if (!prefix && snapshot.layers && retained++ < limit) continue;
         turn.content = prefix + buildingSnapshotSummary(snapshot);
     }
     return history;
 }
 
 export async function sendToolRequest(provider, turns, systemMessage, tools = [], responseFormat = null, {signal, role, nativeVision = false, buildingTools = false, maxContextImages = 4, maxContextBuildingInspections = 2} = {}) {
-    const model = provider.model_name || defaults[provider.constructor.prefix];
+    const model = provider.model_name || (provider.constructor.prefix === 'andy' ? 'auto' : null);
     if (!model) throw new Error('Select an explicit model for native tool calling');
     const params = { ...(provider.params || {}) };
     // The experimental path owns its tools, structured messages and non-streaming response.
@@ -114,7 +107,10 @@ export async function sendToolRequest(provider, turns, systemMessage, tools = []
                 if (!info.isFile() || info.size > bytesRemaining) throw new Error('image exceeds payload limit');
                 const data = await readFile(attachment.path);
                 if (data.length > bytesRemaining) throw new Error('image exceeds payload limit');
-                parts.push({type:'image_url',image_url:{url:`data:${attachment.mimeType};base64,${data.toString('base64')}`}});
+                const encoded = data.toString('base64');
+                if (provider.anthropic)
+                    parts.push({type:'image',source:{type:'base64',media_type:attachment.mimeType,data:encoded}});
+                else parts.push({type:'image_url',image_url:{url:`data:${attachment.mimeType};base64,${encoded}`}});
                 bytesRemaining -= data.length; remaining--;
             } catch { parts[0].text += '\n[Image unavailable or exceeds payload limit.]'; }
         }
@@ -172,6 +168,11 @@ export async function sendToolRequest(provider, turns, systemMessage, tools = []
     };
     if (provider.constructor.prefix === 'ollama' || provider.constructor.prefix === 'ollama_cloud') {
         const response = await provider.send(provider.chat_endpoint, { ...pack, messages: messages.map(turn => {
+            if (Array.isArray(turn.content)) {
+                const images = turn.content.filter(part => part.type === 'image_url').map(part => part.image_url.url.split(',')[1]);
+                const content = turn.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
+                turn = {...turn,content,images};
+            }
             if (!turn.tool_calls) return turn;
             return { ...turn, tool_calls: turn.tool_calls.map(call => ({ ...call, function: { ...call.function, arguments: JSON.parse(call.function.arguments) } })) };
         }), ...(responseFormat ? { format: responseFormat.json_schema.schema } : {}) }, {signal});

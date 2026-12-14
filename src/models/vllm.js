@@ -1,3 +1,4 @@
+import { botPath } from '../config/paths.js';
 // This code uses Dashscope and HTTP to ensure the latest support for the Qwen model.
 // Qwen is also compatible with the OpenAI API format;
 
@@ -64,9 +65,9 @@ export class VLLM {
         console.log(task_id)
         let logDir;
         if (this.task_id === null) {
-            logDir = path.join(__dirname, `../../bots/${this.agent.name}/logs`);
+            logDir = botPath(this.agent.name, 'logs');
         } else {
-            logDir = path.join(__dirname, `../../bots/${this.agent.name}/logs/${task_id}`);
+            logDir = botPath(this.agent.name, 'logs', String(task_id));
         }
 
         await fs.mkdir(logDir, { recursive: true });
